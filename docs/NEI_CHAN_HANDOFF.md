@@ -1,0 +1,110 @@
+# Nei-chan (Qwen4-35B-A3B-Cyber) Live CUA Handoff Guide
+
+This guide explains how **Nei-chan** (`qwen` / `Qwen4-35B-A3B-Cyber`) can drive **FlashCUA-Apple9** directly on Apple Silicon (M3 Pro 36 GB) for sub-450 ms real-time GUI perception and action execution.
+
+---
+
+## Prerequisites & Resource Safety
+
+- **Single-GPU Exclusivity (36 GB UMA):**
+  Never run `flashcua_engine` while the production `:18440` `qwen4-engine` is hot on GPU (`Qwen4-35B-A3B-Cyber-Q4_K_M` uses ~23 GB UMA). Check before launching:
+  ```bash
+  qwen4-ctl status   # Should show: engine : COLD (0 B RAM/GPU)
+  ```
+- **Model Assets (on `/Volumes/External NVMe/Models/`):**
+  - Target VLM: `$HOME/.local/share/qwen4-engine/models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf`
+  - Vision Encoder (Metal F16): `/Volumes/External NVMe/Models/mmproj-Qwen4-35B-A3B-F16.gguf`
+  - Merged RIL DFlash2 Drafter (zero LoRA overhead): `/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-RIL-Q8_0.gguf`
+  - Standalone 7.35 MB RIL LoRA (hot-swappable): `/Volumes/External NVMe/Models/dflash2_ril_lora.gguf`
+
+---
+
+## 1. Quick Start: Live Aim Trainer (Monitor #2)
+
+Always defaults to the second monitor (`NSScreen.screens[1]`, non-floating) so the primary display stays unobstructed:
+
+```bash
+cd "/Volumes/External NVMe/Development/flashcua-apple9"
+make all
+
+# Pixel-perfect 448x256, Full General RIL («), RLT-32 + Row-Ckpt + DFlash2-RIL:
+./scripts/run_aim.sh --size 448x256 --rlt 32 --prefix "«" --targets 30
+
+# Higher resolution 640x384, Full General RIL («):
+./scripts/run_aim.sh --size 640x384 --rlt 48 --prefix "«" --targets 30
+```
+
+---
+
+## 2. General Desktop CUA Pipe Protocol (`bin/flashcua_engine --pipe`)
+
+Any driver (Swift `ScreenCaptureKit`, Python, or Nei-chan's own desktop daemon) can talk to `bin/flashcua_engine --pipe` over stdin/stdout with zero HTTP/JPEG/base64 overhead:
+
+### Startup
+```bash
+./bin/flashcua_engine --pipe \
+  --rlt 48 \
+  --row-ckpt \
+  --prefix "«" \
+  --sys "Real-time desktop agent. Output ONLY one RIL command in « » (e.g. «click!X,Y», «double_click!X,Y», «right!X,Y», «move!X,Y», «type!text», «key!Return» with X,Y in 0..999). No thinking."
+```
+Wait for one JSON line on stdout:
+```json
+{"ready":true,"prefix_tok":55,"suffix_tok":11}
+```
+
+### Per-Frame Binary Request (stdin)
+Send a 20-byte little-endian `uint32[5]` header followed by optional UTF-8 `task` string and raw `w * h * 3` RGB24 bytes:
+- `hdr[0] = 0x46435541` (`'FCUA'` magic)
+- `hdr[1] = w` (multiple of 32, e.g. `448` or `640`)
+- `hdr[2] = h` (multiple of 32, e.g. `256` or `384`)
+- `hdr[3] = 0` (reserved flags)
+- `hdr[4] = task_len` (`0` to reuse the cached Chunk-0 task prompt; `>0` to re-warm Chunk-0 with a new task string!)
+- `task_bytes` (`task_len` UTF-8 bytes)
+- `rgb_bytes` (`w * h * 3` tightly packed RGB24 bytes)
+
+### Per-Frame JSON Response (stdout)
+```json
+{"ril":"«click!310,710»","tot_ms":393.1,"vit_ms":38.4,"pre_ms":233.2,"dec_ms":121.3,"img_tok":32,"gen_tok":10}
+```
+
+### Coordinate Mapping
+All RIL coordinates are normalized `0..999` along width and height:
+```
+screen_x = capture_rect.minX + (ril_x / 999.0) * (capture_rect.width  - 1)
+screen_y = capture_rect.minY + (ril_y / 999.0) * (capture_rect.height - 1)
+```
+
+---
+
+## 3. Re-training the RIL DFlash2 LoRA for New Workflows
+
+To adapt the 7.35 MB DFlash2 drafter to new desktop apps, games, or RIL verbs:
+
+```bash
+# 1. Harvest vision-conditioned hc_mixed + top-32 teacher logits (~2.5 min for 160 seqs)
+./bin/harvest_ril_df2d --n-seqs 160 -o "/Volumes/External NVMe/tmp/flashcua/ril_vision_df2d.bin"
+
+# 2. Train 7.35 MB LoRA on local M3 Pro MPS (~43 seconds!)
+python3 "/Volumes/External NVMe/Models/scripts/train_dflash2_lora.py" \
+  --dataset "/Volumes/External NVMe/tmp/flashcua/ril_vision_df2d.bin" \
+  --dft-dir "/Volumes/External NVMe/tmp/flashcua/dft_w" \
+  --tgt-dir "/Volumes/External NVMe/tmp/flashcua/tgt_w" \
+  --out-lora "/Volumes/External NVMe/Models/dflash2_ril_lora.gguf" \
+  --block-size 12 --ctx-len 123 --rank 16 --selector-rank 32 --alpha 32 \
+  --steps 300 --batch-size 4 --lr 1.2e-4 --val-every 60 --val-seqs 16
+
+# 3. Merge & quantize preserving F16 on fc.weight + selector_hidden.weight (~3 seconds!)
+"/Volumes/External NVMe/Models/llama.cpp/build/bin/llama-export-lora" \
+  -m "$HOME/.local/share/qwen4-engine/models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf" \
+  --lora "/Volumes/External NVMe/Models/dflash2_ril_lora.gguf" \
+  -o "/Volumes/External NVMe/tmp/flashcua/Qwen4-35B-A3B-DFlash2-RIL-F16.gguf"
+
+"/Volumes/External NVMe/Models/llama.cpp/build/bin/llama-quantize" \
+  --tensor-type fc.weight=f16 \
+  --tensor-type selector_hidden.weight=f16 \
+  --tensor-type selector_predecessor.weight=q4_k \
+  --tensor-type selector_successor.weight=q4_k \
+  "/Volumes/External NVMe/tmp/flashcua/Qwen4-35B-A3B-DFlash2-RIL-F16.gguf" \
+  "/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-RIL-Q8_0.gguf" Q8_0
+```

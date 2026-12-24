@@ -1,0 +1,14 @@
+# Build outputs & binaries
+bin/
+*.o
+*.dSYM/
+default.metallib
+
+# Large model weights, LoRAs, datasets, and debug captures
+*.gguf
+*.bin
+*.ppm
+*.png
+*.jpg
+*.log
+.DS_Store

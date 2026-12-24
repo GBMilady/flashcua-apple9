@@ -1,0 +1,36 @@
+LLAMA_DIR ?= /Volumes/External NVMe/Models/llama.cpp
+LLAMA_LIB ?= $(LLAMA_DIR)/build/bin
+METALLIB  ?= $(HOME)/.local/share/qwen4-engine/current/bin/default.metallib
+
+CXX       := clang++
+CXXFLAGS  := -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter
+INCLUDES  := -I"$(LLAMA_DIR)/include" -I"$(LLAMA_DIR)/src" -I"$(LLAMA_DIR)/ggml/include" -I"$(LLAMA_DIR)/common" -I"$(LLAMA_DIR)/tools/mtmd"
+LDFLAGS   := -L"$(LLAMA_LIB)" -Wl,-rpath,"$(LLAMA_LIB)" -lllama -lllama-common -lmtmd -lggml -lggml-base
+
+SWIFTC    := swiftc
+SWIFTFLAGS := -O -framework AppKit -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Accelerate
+
+.PHONY: all clean engine aim harvest metallib
+
+all: metallib engine aim harvest
+
+bin:
+	@mkdir -p bin
+
+metallib: bin
+	@ln -sfn "$(METALLIB)" bin/default.metallib
+
+engine: bin/flashcua_engine
+bin/flashcua_engine: src/flashcua_engine.cpp | bin metallib
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(LDFLAGS) -o $@
+
+aim: bin/flashcua_aim
+bin/flashcua_aim: src/flashcua_aim.swift | bin
+	$(SWIFTC) $(SWIFTFLAGS) $< -o $@
+
+harvest: bin/harvest_ril_df2d
+bin/harvest_ril_df2d: src/harvest_ril_df2d.cpp | bin metallib
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< $(LDFLAGS) -o $@
+
+clean:
+	rm -rf bin
