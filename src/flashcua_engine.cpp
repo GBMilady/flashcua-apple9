@@ -128,6 +128,7 @@ struct EngineCfg {
     int rlt_halo             = 1;  // 1 = 3x3 halo around changed cells; 2 = Manhattan-2 diamond halo
     bool use_drafter         = true;
     bool ril_spec            = true;
+    bool early_stop_2coord   = true; // Aim Trainer speed optimization; disable via --no-early-stop for general desktop RIL
     bool row_ckpt            = false;
     bool mmproj_ane          = false; // true -> host/H15 ANE MIL vision encoder (offloads G15S Metal GPU!)
     bool pipe_mode           = false;
@@ -162,9 +163,11 @@ public:
     llama_adapter_lora * dft_lora_adapter = nullptr;
     mtmd_context * mctx = nullptr;
 
-    // Pre-tokenized suffix tokens (after image): <|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n + asst_prefix
+    // Pre-tokenized suffix tokens (after image): <|vision_end|> + post_img_note + <|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n + asst_prefix
     llama_tokens prefix_tokens;
     llama_tokens suffix_tokens;
+    llama_tokens base_suffix_head; // <|vision_end|>
+    llama_tokens base_suffix_tail; // <|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n + asst_prefix
     llama_pos    prefix_n_pos = 0;
     int32_t      n_vocab = 0;
     int32_t      n_embd_inp = 0;
@@ -203,6 +206,7 @@ public:
     bool row_ckpt_clean = false;
 
     void clear_gpu_row_slots() {
+        if (!cfg.row_ckpt) return;
         if (ctx) {
             llama_memory_t mem = llama_get_memory(ctx);
             for (int s = 2; s < 2 + MAX_GPU_ROW_SLOTS; ++s) {
@@ -533,7 +537,7 @@ public:
             if (t3.size() == 1) tok_bang = t3[0];
             auto t4 = common_tokenize(vocab, ",", false, false);
             if (t4.size() == 1) tok_comma = t4[0];
-            for (const char * v : { "click", "right", "middle", "double", "triple", "move", "drag", "scroll", "key", "type", "noop", "done", "fail" }) {
+            for (const char * v : { "click", "right", "middle", "double", "double_click", "triple", "move", "drag", "scroll", "mousedown", "mouseup", "key", "keydown", "keyup", "type", "noop", "wait", "answer", "done", "fail" }) {
                 auto tv = common_tokenize(vocab, v, false, false);
                 if (tv.size() == 1) verb_tokens.push_back(tv[0]);
             }
@@ -609,6 +613,20 @@ public:
             return false;
         }
 
+        // Split suffix_tokens into [<|vision_end|>] + [rest] so set_post_img_note() can inject
+        // per-step rolling action history AFTER the image in <0.05 ms with ZERO Chunk-0 re-prefill
+        // and ZERO GPU row-checkpoint invalidation!
+        base_suffix_head.assign(suffix_tokens.begin(), suffix_tokens.begin() + 1);
+        base_suffix_tail.assign(suffix_tokens.begin() + 1, suffix_tokens.end());
+
+        // Invalidate row_ckpts whenever Chunk 0 (seq 0) changes so GPU slots 2..15 never replay stale task/history!
+        // Keep embd_cache/bg_embd intact (pixel embeddings are task-independent so Patch-Delta Sparse-RLT stays hot!).
+        clear_gpu_row_slots();
+        row_ckpts.clear();
+        row_hashes.clear();
+        have_row_ckpts = false;
+        row_ckpt_clean = false;
+
         // Evaluate Chunk 0 ONCE into seq_id = 0 and keep it frozen!
         llama_memory_t mem = llama_get_memory(ctx);
         llama_memory_seq_rm(mem, 0, -1, -1);
@@ -625,6 +643,15 @@ public:
         prefix_n_pos = (llama_pos) prefix_tokens.size();
         cached_task = user_task;
         return true;
+    }
+
+    void set_post_img_note(const std::string & note) {
+        suffix_tokens = base_suffix_head;
+        if (!note.empty()) {
+            auto ntoks = common_tokenize(vocab, note, false, false);
+            suffix_tokens.insert(suffix_tokens.end(), ntoks.begin(), ntoks.end());
+        }
+        suffix_tokens.insert(suffix_tokens.end(), base_suffix_tail.begin(), base_suffix_tail.end());
     }
 
     FrameResult infer_rgb(int w, int h, const uint8_t * rgb) {
@@ -904,7 +931,7 @@ public:
             size_t bang = s.find('!', b);
             if (bang == std::string::npos) return;
             std::string verb = s.substr(b + 2, bang - (b + 2)); // "«" is 2 UTF-8 bytes (0xC2 0xAB)
-            is_2coord = (verb == "click" || verb == "right" || verb == "middle" || verb == "double" || verb == "triple" || verb == "move");
+            is_2coord = (verb == "click" || verb == "right" || verb == "middle" || verb == "double" || verb == "double_click" || verb == "triple" || verb == "move");
             if (!is_2coord) return;
             for (size_t i = bang + 1; i < s.size(); ++i) {
                 char ch = s[i];
@@ -927,7 +954,7 @@ public:
             if (t == tok_close_guil || piece.find("»") != std::string::npos || gen_text.find("»") != std::string::npos) {
                 return true;
             }
-            if (cfg.ril_spec) {
+            if (cfg.ril_spec && cfg.early_stop_2coord) {
                 int xd = 0, yd = 0; bool sc = false, is2 = false;
                 parse_coord_state(gen_text, xd, sc, yd, is2);
                 if (is2 && sc && xd >= 1 && yd == 3) {
@@ -987,7 +1014,7 @@ public:
                         if (is2 && !sc && xd == cfg.max_x_digits && j + 1 < draft_out.size() && tok_comma != LLAMA_TOKEN_NULL) {
                             draft_out[j + 1] = tok_comma;
                         }
-                        if (is2 && sc && xd >= 1 && yd == 3) {
+                        if (cfg.early_stop_2coord && is2 && sc && xd >= 1 && yd == 3) {
                             draft_out.resize(j + 1);
                             break;
                         }
@@ -1139,9 +1166,10 @@ int main(int argc, char ** argv) {
         else if (a == "--rlt-halo"&& i + 1 < argc) cfg.rlt_halo     = std::atoi(argv[++i]);
         else if (a == "--row-ckpt")                cfg.row_ckpt     = true;
         else if (a == "--mmproj-ane")              cfg.mmproj_ane   = true;
-        else if (a == "--no-draft")                cfg.use_drafter  = false;
-        else if (a == "--no-ril-spec")             cfg.ril_spec     = false;
-        else if (a == "--pipe")                    cfg.pipe_mode    = true;
+        else if (a == "--no-draft")                cfg.use_drafter      = false;
+        else if (a == "--no-ril-spec")             cfg.ril_spec         = false;
+        else if (a == "--no-early-stop")           cfg.early_stop_2coord = false;
+        else if (a == "--pipe")                    cfg.pipe_mode        = true;
         else if (a == "--bench")                   cfg.bench_mode   = true;
         else if (a == "--verbose")                 cfg.quiet        = false;
     }
@@ -1234,13 +1262,20 @@ int main(int argc, char ** argv) {
             break;
         }
         const uint32_t w = hdr[1], h = hdr[2], flags = hdr[3], task_len = hdr[4];
-        (void) flags;
+        if (flags & 1u) {
+            eng.reset_temporal_caches();
+        }
         if (task_len > 0) {
             std::string new_task(task_len, '\0');
             if (!read_exact(stdin, new_task.data(), task_len)) break;
-            if (new_task != eng.cached_task) {
+            if (flags & 2u) {
+                // Fast post-image suffix note update (keeps Chunk-0 & GPU row_ckpts 100% hot!)
+                eng.set_post_img_note(new_task);
+            } else if (new_task != eng.cached_task) {
                 eng.set_task_and_prefix(new_task, eng.cfg.asst_prefix);
             }
+        } else if (flags & 2u) {
+            eng.set_post_img_note("");
         }
         const size_t nbytes = (size_t) w * h * 3;
         rgb.resize(nbytes);

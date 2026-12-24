@@ -8,11 +8,11 @@ INCLUDES  := -I"$(LLAMA_DIR)/include" -I"$(LLAMA_DIR)/src" -I"$(LLAMA_DIR)/ggml/
 LDFLAGS   := -L"$(LLAMA_LIB)" -Wl,-rpath,"$(LLAMA_LIB)" -lllama -lllama-common -lmtmd -lggml -lggml-base
 
 SWIFTC    := swiftc
-SWIFTFLAGS := -O -framework AppKit -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Accelerate
+SWIFTFLAGS := -O -framework AppKit -framework Carbon -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Accelerate
 
-.PHONY: all clean engine aim harvest metallib
+.PHONY: all clean engine aim desktop sandbox harvest metallib
 
-all: metallib engine aim harvest
+all: metallib engine aim desktop sandbox harvest
 
 bin:
 	@mkdir -p bin
@@ -27,6 +27,14 @@ bin/flashcua_engine: src/flashcua_engine.cpp | bin metallib
 aim: bin/flashcua_aim
 bin/flashcua_aim: src/flashcua_aim.swift | bin
 	$(SWIFTC) $(SWIFTFLAGS) $< -o $@
+
+desktop: bin/flashcua_desktop
+bin/flashcua_desktop: src/flashcua_desktop.swift | bin
+	$(SWIFTC) $(SWIFTFLAGS) $< -o $@
+
+sandbox: bin/flashcua_sandbox
+bin/flashcua_sandbox: src/flashcua_sandbox.swift | bin
+	$(SWIFTC) -O -framework AppKit $< -o $@
 
 harvest: bin/harvest_ril_df2d
 bin/harvest_ril_df2d: src/harvest_ril_df2d.cpp | bin metallib

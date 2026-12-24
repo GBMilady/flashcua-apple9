@@ -19,7 +19,44 @@ This guide explains how **Nei-chan** (`qwen` / `Qwen4-35B-A3B-Cyber`) can drive 
 
 ---
 
-## 1. Quick Start: Live Aim Trainer (Monitor #2)
+## 1. Quick Start: Live Desktop CUA (`bin/flashcua_desktop`)
+
+`bin/flashcua_desktop` gives **Nei-chan** full real-time macOS desktop perception and control over **unmodified full-intelligence `Qwen4-35B-A3B-Cyber-Q4_K_M`** via `ScreenCaptureKit` + `Accelerate` vImage + zero-copy `'FCUA'` IPC + full CMU RIL `CGEvent` execution (`click`, `double`/`double_click`, `triple`, `right`, `middle`, `move`, `drag`, `scroll`, `mousedown`/`mouseup`, `type!"..."`, `key!...`, `keydown`/`keyup`, modifier tuples `(cmd,)`, `noop!`, `done!"..."`, `fail!"..."`).
+
+```bash
+cd "/Volumes/External NVMe/Development/flashcua-apple9"
+make all
+
+# List available displays & visible windows:
+./bin/flashcua_desktop --list
+
+# Safe zero-click preview (--dry-run --once) against any macOS window:
+./scripts/run_desktop.sh --window "Google Chrome" --dry-run --once --task "Click the green Code button"
+
+# Interactive multi-step desktop control with per-action confirmation:
+./scripts/run_desktop.sh --window "Notes" --confirm --task "Create a note and write hello"
+
+# Programmatic single-step JSON mode (ideal as a tool call from Nei-chan's own loop):
+./scripts/run_desktop.sh --window "Safari" --once --json --task "Click the address bar"
+```
+
+### Built-In Safety Guardrails
+- **Global `ESC` Emergency Stop:** Pressing `Escape` anytime immediately releases all held keys/buttons (`letGo()`) and halts the loop (synthetic `DesktopHands.mark` events are ignored so agent `key!escape` never self-triggers).
+- **Strict Target Clamping:** Normalized `0..999` coordinates are clamped inside the captured window/display `CGRect`—actions cannot escape the scoped target.
+- **Monitor #2 Default & `--keep-pointer`:** `--display` defaults to Monitor #2 (`1`) when present, and `--window` mode snaps the user's cursor back after clicks by default (`--no-keep-pointer` to disable).
+- **`--dry-run` / `--confirm` / `--max-steps` / `--post-to-pid`:** Full inspection, step-by-step confirmation, bounded episode length (default `20`), and optional PID-targeted event injection.
+
+### Live Verification Sandbox (Monitor #2)
+Run the included native AppKit multi-widget verification app on Monitor #2 to end-to-end test `click` + Unicode `type` + checkbox + `Submit` + visual `done!` termination:
+```bash
+./bin/flashcua_sandbox &
+./scripts/run_desktop.sh --window "FlashCUA Desktop Sandbox" --max-steps 10 \
+  --task 'Click the Message text box, type hello nei-chan, check Confirm live handoff, click Submit, then output done once DONE - VERIFIED appears.'
+```
+
+---
+
+## 2. Quick Start: Live Aim Trainer (Monitor #2)
 
 Always defaults to the second monitor (`NSScreen.screens[1]`, non-floating) so the primary display stays unobstructed:
 
@@ -36,7 +73,7 @@ make all
 
 ---
 
-## 2. General Desktop CUA Pipe Protocol (`bin/flashcua_engine --pipe`)
+## 3. General Desktop CUA Pipe Protocol (`bin/flashcua_engine --pipe`)
 
 Any driver (Swift `ScreenCaptureKit`, Python, or Nei-chan's own desktop daemon) can talk to `bin/flashcua_engine --pipe` over stdin/stdout with zero HTTP/JPEG/base64 overhead:
 
@@ -58,8 +95,10 @@ Send a 20-byte little-endian `uint32[5]` header followed by optional UTF-8 `task
 - `hdr[0] = 0x46435541` (`'FCUA'` magic)
 - `hdr[1] = w` (multiple of 32, e.g. `448` or `640`)
 - `hdr[2] = h` (multiple of 32, e.g. `256` or `384`)
-- `hdr[3] = 0` (reserved flags)
-- `hdr[4] = task_len` (`0` to reuse the cached Chunk-0 task prompt; `>0` to re-warm Chunk-0 with a new task string!)
+- `hdr[3] = flags`:
+  - Bit `0` (`1`): reset temporal ViT / `embd_cache` / `row_ckpts` (use on window/scene switches)
+  - Bit `1` (`2`): fast post-image suffix note mode — `task_bytes` is appended right after `<|vision_end|>` in `suffix_tokens` (`<0.05 ms` tokenize, **0 ms Chunk-0 re-prefill**, keeps GPU `row_ckpts` hot across multi-step rolling action histories!)
+- `hdr[4] = task_len` (`0` to reuse cached Chunk 0 / clear post-image note; `>0` to update Chunk 0 or post-image note depending on `flags & 2`)
 - `task_bytes` (`task_len` UTF-8 bytes)
 - `rgb_bytes` (`w * h * 3` tightly packed RGB24 bytes)
 
@@ -77,7 +116,7 @@ screen_y = capture_rect.minY + (ril_y / 999.0) * (capture_rect.height - 1)
 
 ---
 
-## 3. Re-training the RIL DFlash2 LoRA for New Workflows
+## 4. Re-training the RIL DFlash2 LoRA for New Workflows
 
 To adapt the 7.35 MB DFlash2 drafter to new desktop apps, games, or RIL verbs:
 

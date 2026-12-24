@@ -27,6 +27,7 @@ Measured on a single **Apple M3 Pro 36 GB** laptop using CMU FlashCUA's exact `9
 | **Strike 2** | Full-span 320-seq (`seq_len=147`, `st=123..133`) **DFlash2-RIL v2** LoRA (7.35 MB, 58s MPS) merged `Q8_0 + F16(fc, selector_hidden)` + lossless RIL grammar polishing (`TAU=0.08`, `CONF_TEMP=0.85`) | Lifted held-out `mean_len` `1.000 → 4.042` across Pass 1 & Pass 2; hit **`61.5 ms`** single-pass live full-command decode (`«click!342,511»`) | **KEEP (Core Win)** |
 | **Strike 3** | Surgical mixed-quant routed experts (`ffn_*_exps` → `Q3_K` 27 GB / `Q2_K` 24 GB; GDN/QSA/PLE/LMHead untouched) | **Slower** on Metal prefill (`326.8 ms` / `290.1 ms` vs `280.5 ms` stock `Q4_K_M`) because `mul_mm_id_q4_K` is Apple9's hand-tuned simdgroup-matrix kernel while `Q3_K`/`Q2_K` hit ALU bit-unpacking overhead | **REJECTED (`Q4_K_M` wins)** |
 | **Strike 4** | H15 ANE Sparse-RLT ViT (`--mmproj-ane`, `GGML_ANE_MMPROJ=1`, `K=32`) | **`220.3 ms`** vs **`38.2 ms`** on G15S Metal (`5.8×` slower due to 27 sequential ANE IOSurface/CPU-attention sync roundtrips) | **REJECTED (Metal wins)** |
+| **Strike 5** | Full Live macOS Desktop CUA (`bin/flashcua_desktop` + `bin/flashcua_sandbox` + post-image suffix history `flags & 2`) on unmodified `Q4_K_M` | **5/5 zero-error live multi-step workflow** (`click` → `type!"hello nei-chan"` → `click` checkbox → `click` Submit → `done!`) on Monitor #2 via real `ScreenCaptureKit` + `CGEvent`; post-image history keeps Chunk 0 frozen and slashes per-step ViT **`665 → 83.4–90.7 ms`** (`931.9 ms` steady-state step at `640×384`) | **KEEP (Shipped Live!)** |
 | **Ablation** | `mmproj-Q8_0` vs `mmproj-F16` & `Q4F16` drafter vs `Q8_0+F16` drafter | `mmproj-F16` matched `Q8_0` speed (`52.9` vs `53.2 ms`) with higher accuracy (`9/9` vs `8/9`); `Q8_0+F16` drafter beat `Q4F16` by ~35 ms/frame | **KEEP `F16` ViT + `Q8_0+F16` Drafter** |
 
 ---
@@ -35,17 +36,20 @@ Measured on a single **Apple M3 Pro 36 GB** laptop using CMU FlashCUA's exact `9
 
 ```
 flashcua-apple9/
-├── Makefile                  # Builds bin/flashcua_engine, bin/flashcua_aim, bin/harvest_ril_df2d
+├── Makefile                    # Builds engine, aim, desktop, sandbox, and harvest binaries
 ├── src/
-│   ├── flashcua_engine.cpp   # Native C++ VLM + RLT ViT + GPU Row-Slots + DFlash2-RIL v2 + grammar polishing
-│   ├── flashcua_aim.swift    # Native macOS ScreenCaptureKit + Accelerate SIMD + CGEvent Aim Trainer (Monitor #2)
-│   └── harvest_ril_df2d.cpp  # Full-span (seq_len=147) vision-conditioned RIL dataset harvester for DFlash2 LoRA
+│   ├── flashcua_engine.cpp     # Native C++ VLM + RLT ViT + GPU Row-Slots + Post-Img History + DFlash2-RIL v2
+│   ├── flashcua_desktop.swift  # Live macOS Desktop CUA controller (ScreenCaptureKit + full CMU RIL CGEvent executor)
+│   ├── flashcua_sandbox.swift  # Native AppKit multi-widget live verification sandbox (Monitor #2)
+│   ├── flashcua_aim.swift      # Native macOS ScreenCaptureKit + Accelerate SIMD + CGEvent Aim Trainer (Monitor #2)
+│   └── harvest_ril_df2d.cpp    # Full-span (seq_len=147) vision-conditioned RIL dataset harvester for DFlash2 LoRA
 ├── scripts/
-│   ├── run_aim.sh            # Live Monitor #2 Aim Trainer launcher with tuned G15S Metal + DFlash2-RIL v2 env
-│   └── run_bench.sh          # Offline synthetic benchmark launcher
+│   ├── run_desktop.sh          # Live macOS Desktop CUA launcher (window/display capture + full RIL + safety guardrails)
+│   ├── run_aim.sh              # Live Monitor #2 Aim Trainer launcher with tuned G15S Metal + DFlash2-RIL v2 env
+│   └── run_bench.sh            # Offline synthetic benchmark launcher
 └── docs/
-    ├── ARCHITECTURE.md       # Pipeline diagram, Apple Silicon architectural laws & Patch 0095/0095b summary
-    └── NEI_CHAN_HANDOFF.md   # Live desktop CUA pipe protocol, safety guardrails & LoRA re-training guide
+    ├── ARCHITECTURE.md         # Pipeline diagram, Apple Silicon architectural laws & Patch 0095/0095b summary
+    └── NEI_CHAN_HANDOFF.md     # Live desktop CUA CLI, pipe protocol, safety guardrails & LoRA re-training guide
 ```
 
 ---
@@ -67,6 +71,15 @@ make all
 
 # 5. Run 100%-accuracy high-res live Monitor #2 Aim Trainer (640x384 full general RIL « — 30/30, 3.0-3.9 px)
 ./scripts/run_aim.sh --size 640x384 --rlt 48 --prefix "«" --targets 30
+
+# 6. List capturable macOS displays & windows
+./bin/flashcua_desktop --list
+
+# 7. Run live macOS Desktop CUA (dry-run preview on any window, zero clicks/keys)
+./scripts/run_desktop.sh --window "Google Chrome" --dry-run --once --task "Click the search bar"
+
+# 8. Run live macOS Desktop CUA on Monitor #2 (full RIL: click/double/right/drag/scroll/type/key/done)
+./scripts/run_desktop.sh --display 1 --confirm --task "Your desktop task here"
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for deep technical details and [docs/NEI_CHAN_HANDOFF.md](docs/NEI_CHAN_HANDOFF.md) for integrating **Nei-chan** (`Qwen4-35B-A3B-Cyber`) over the zero-copy `--pipe` binary protocol.
