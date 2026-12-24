@@ -77,19 +77,27 @@ static void make_aim_rgb(int w, int h, float tx, float ty, float r_scale, int bg
     }
 }
 
-// Synthetic desktop form (mirrors CMU Stage.swift boxes) so DFlash2 generalizes to real GUI clicks/types/keys!
+// Synthetic desktop form (dark & light themes, inputs, buttons, status banners) so DFlash2 v3
+// learns EVERY desktop RIL verb: click/double/right/move/drag/scroll/type/key/noop/done/fail!
 static void make_desktop_rgb(int w, int h, std::mt19937 & rng, std::vector<uint8_t> & rgb,
-                             int & out_bx, int & out_by, std::string & out_color_name) {
-    rgb.assign((size_t) w * h * 3, 245);
+                             int & out_bx, int & out_by, std::string & out_color_name, bool show_done_banner) {
+    const bool dark = (rng() % 2 == 0);
+    rgb.assign((size_t) w * h * 3, dark ? 28 : 245);
     // Sidebar
-    fill_rect(rgb, w, h, 0, 0, w / 5, h, 230, 234, 240);
-    // Top bar
-    fill_rect(rgb, w, h, 0, 0, w, h / 10, 40, 44, 52);
-    // 3 white input boxes
+    fill_rect(rgb, w, h, 0, 0, w / 5, h, dark ? 38 : 230, dark ? 42 : 234, dark ? 50 : 240);
+    // Top titlebar
+    fill_rect(rgb, w, h, 0, 0, w, h / 10, dark ? 22 : 40, dark ? 24 : 44, dark ? 30 : 52);
+    // 3 input boxes (focused blue border on box 0 half the time)
     for (int i = 0; i < 3; ++i) {
         int bx = w / 3, by = h / 5 + i * (h / 5);
-        fill_rect(rgb, w, h, bx - 1, by - 1, w / 2 + 2, h / 10 + 2, 160, 165, 175);
-        fill_rect(rgb, w, h, bx, by, w / 2, h / 10, 255, 255, 255);
+        uint8_t br = (i == 0 && !show_done_banner) ? 55 : (dark ? 75 : 160);
+        uint8_t bg = (i == 0 && !show_done_banner) ? 135 : (dark ? 80 : 165);
+        uint8_t bb = (i == 0 && !show_done_banner) ? 245 : (dark ? 90 : 175);
+        fill_rect(rgb, w, h, bx - 2, by - 2, w / 2 + 4, h / 10 + 4, br, bg, bb);
+        fill_rect(rgb, w, h, bx, by, w / 2, h / 10, dark ? 48 : 255, dark ? 52 : 255, dark ? 60 : 255);
+    }
+    if (show_done_banner) {
+        fill_rect(rgb, w, h, w / 4, (int) (h * 0.80f), w / 2, h / 8, 28, 165, 85);
     }
     // Highlighted target button at random position
     struct Col { const char * name; uint8_t r, g, b; };
@@ -98,7 +106,7 @@ static void make_desktop_rgb(int w, int h, std::mt19937 & rng, std::vector<uint8
     out_color_name = col.name;
     int bw = w / 6, bh = h / 9;
     int x0 = (int) (w * 0.12f) + (int) (rng() % std::max(1, (int) (w * 0.72f) - bw));
-    int y0 = (int) (h * 0.15f) + (int) (rng() % std::max(1, (int) (h * 0.72f) - bh));
+    int y0 = (int) (h * 0.15f) + (int) (rng() % std::max(1, (int) (h * 0.62f) - bh));
     fill_rect(rgb, w, h, x0, y0, bw, bh, col.r, col.g, col.b);
     out_bx = (int) ((x0 + bw * 0.5f) / w * 999.0f);
     out_by = (int) ((y0 + bh * 0.5f) / h * 999.0f);
@@ -180,7 +188,10 @@ int main(int argc, char ** argv) {
     const bool use_mrope = mtmd_decode_use_mrope(mctx);
 
     // Split template into Chunk 0 (prefix) and Chunk 2 (suffix ending at «)
-    const std::string sys = "Real-time desktop agent. Output ONLY one RIL command in « » (e.g. «click!X,Y» with X,Y in 0..999). No thinking.";
+    const std::string sys =
+        "macOS desktop agent. Output ONLY ONE RIL command in « » per screenshot. No prose.\n"
+        "Coords X,Y in 0..999 (0,0 top-left, 999,999 bottom-right).\n"
+        "Commands: «click!X,Y» «double!X,Y» «right!X,Y» «middle!X,Y» «move!X,Y» «drag!X1,Y1,X2,Y2» «scroll!N,X,Y» «type!\"text\"» «key!cmd,a» «noop!» «done!\"summary\"» «fail!\"reason\"»";
     const std::string user_aim = "Click the bullseye target center.";
     auto split_tmpl = [&](const std::string & user_txt, llama_tokens & pre, llama_tokens & suf) {
         pre.clear(); suf.clear();
@@ -263,20 +274,59 @@ int main(int argc, char ** argv) {
         }
     };
 
+    const std::vector<std::string> type_samples = {
+        "hello nei-chan", "flashcua-apple9", "https://github.com/GBMilady", "git status",
+        "make all", "hello world", "test@example.com", "qwen4-cyber", "42", "meeting notes"
+    };
+    const std::vector<std::string> key_tasks = {
+        "Press Command+A to select all text.",
+        "Press Command+C to copy the selection.",
+        "Press Command+V to paste.",
+        "Press Return to submit.",
+        "Press Tab to move to the next input field.",
+        "Press Escape to close the popup.",
+        "Press Command+Space to open Spotlight.",
+        "Press Command+L to focus the browser address bar.",
+        "Press Backspace to delete the last character."
+    };
+
     auto t0 = std::chrono::steady_clock::now();
     for (int s = 0; s < n_seqs; ++s) {
-        bool is_desktop = (s % 4 == 3); // 75% Aim Trainer (diverse full-screen coords), 25% Desktop UI!
+        // 40% Aim Trainer (click!X,Y across full screen), 60% diverse multi-verb Desktop RIL!
+        bool is_desktop = (s % 5 >= 2);
         std::string user_txt = user_aim;
         if (!is_desktop) {
             make_aim_rgb(img_w, img_h, dist_x(rng), dist_y(rng), dist_r(rng), (int) (rng() % 21) - 10, rgb);
         } else {
+            int sub = s % 12;
             int bx, by; std::string col_name;
-            make_desktop_rgb(img_w, img_h, rng, rgb, bx, by, col_name);
-            int sub = (s / 4) % 4;
-            if      (sub == 0) user_txt = "Click the " + col_name + " button.";
-            else if (sub == 1) user_txt = "Double click the " + col_name + " button.";
-            else if (sub == 2) user_txt = "Right click the " + col_name + " button.";
-            else               user_txt = "Move mouse to the " + col_name + " button.";
+            bool show_done = (sub == 10);
+            make_desktop_rgb(img_w, img_h, rng, rgb, bx, by, col_name, show_done);
+            switch (sub) {
+                case 0: case 1:
+                    user_txt = "Click the " + col_name + " button."; break;
+                case 2:
+                    user_txt = "Double click the " + col_name + " button."; break;
+                case 3:
+                    user_txt = "Right click the " + col_name + " button."; break;
+                case 4:
+                    user_txt = "Move the cursor to the " + col_name + " button."; break;
+                case 5:
+                    user_txt = "Drag the " + col_name + " button to the bottom-right corner."; break;
+                case 6:
+                    user_txt = (rng() % 2 == 0) ? "Scroll down 5 steps in the center of the window." : "Scroll up 4 steps in the center of the window."; break;
+                case 7: case 8:
+                    user_txt = "The top text box is focused. Type \"" + type_samples[rng() % type_samples.size()] + "\" into it."; break;
+                case 9:
+                    user_txt = key_tasks[rng() % key_tasks.size()]; break;
+                case 10:
+                    user_txt = "The green confirmation banner at the bottom is now visible. Report task complete using done."; break;
+                default:
+                    user_txt = (rng() % 2 == 0)
+                        ? "The page is still loading. Wait one frame using noop."
+                        : "Click the purple Settings gear icon (if not present on screen, report fail).";
+                    break;
+            }
         }
 
         llama_pos prefix_n_pos = (llama_pos) pre_aim.size();

@@ -176,7 +176,10 @@ public:
     llama_token  tok_im_end     = LLAMA_TOKEN_NULL;
     llama_token  tok_bang       = LLAMA_TOKEN_NULL;
     llama_token  tok_comma      = LLAMA_TOKEN_NULL;
+    llama_token  tok_quote      = LLAMA_TOKEN_NULL;
     std::vector<llama_token> verb_tokens;
+    std::vector<llama_token> quoted_verb_tokens; // type, done, fail, answer -> !"
+    std::vector<llama_token> zero_verb_tokens;   // noop, wait, clear -> !»
 
     // Cached sequence 0 prompt prefix state + Patch-Delta E_cache (dense embedding splice cache)
     // + previous RGB frame for RLT patch-delta ViT!
@@ -537,9 +540,19 @@ public:
             if (t3.size() == 1) tok_bang = t3[0];
             auto t4 = common_tokenize(vocab, ",", false, false);
             if (t4.size() == 1) tok_comma = t4[0];
-            for (const char * v : { "click", "right", "middle", "double", "double_click", "triple", "move", "drag", "scroll", "mousedown", "mouseup", "key", "keydown", "keyup", "type", "noop", "wait", "answer", "done", "fail" }) {
+            auto t5 = common_tokenize(vocab, "\"", false, false);
+            if (t5.size() == 1) tok_quote = t5[0];
+            for (const char * v : { "click", "right", "middle", "double", "double_click", "triple", "move", "drag", "scroll", "mousedown", "mouseup", "key", "keydown", "keyup", "type", "noop", "wait", "answer", "done", "fail", "clear" }) {
                 auto tv = common_tokenize(vocab, v, false, false);
                 if (tv.size() == 1) verb_tokens.push_back(tv[0]);
+            }
+            for (const char * v : { "type", "done", "fail", "answer" }) {
+                auto tv = common_tokenize(vocab, v, false, false);
+                if (tv.size() == 1) quoted_verb_tokens.push_back(tv[0]);
+            }
+            for (const char * v : { "noop", "wait", "clear" }) {
+                auto tv = common_tokenize(vocab, v, false, false);
+                if (tv.size() == 1) zero_verb_tokens.push_back(tv[0]);
             }
         }
 
@@ -919,6 +932,12 @@ public:
         auto is_ril_verb = [&](llama_token t) -> bool {
             return std::find(verb_tokens.begin(), verb_tokens.end(), t) != verb_tokens.end();
         };
+        auto is_quoted_verb = [&](llama_token t) -> bool {
+            return std::find(quoted_verb_tokens.begin(), quoted_verb_tokens.end(), t) != quoted_verb_tokens.end();
+        };
+        auto is_zero_verb = [&](llama_token t) -> bool {
+            return std::find(zero_verb_tokens.begin(), zero_verb_tokens.end(), t) != zero_verb_tokens.end();
+        };
 
         // Track 2-coord RIL click state for exact 0-cost grammar-guided speculation:
         //   - After RIL verb (e.g. "click"), speculatively verify '!' in the same pass!
@@ -987,18 +1006,35 @@ public:
                 common_speculative_draft(spec);
 
                 // Lossless RIL Grammar-Constrained Draft Polishing:
-                // Enforce deterministic RIL delimiters ('!' after verb, ',' after 3 X-digits, trim past '»')
-                // on the speculative draft BEFORE target verification (100% lossless greedy verification!).
+                // Enforce deterministic RIL delimiters ('!' after verb, '!"' after type/done/fail,
+                // '!»' after noop/wait, ',' after 3 X-digits, '»' after 3 Y-digits) BEFORE target
+                // verification (100% lossless greedy verification!).
                 if (cfg.ril_spec) {
                     if (tok_bang != LLAMA_TOKEN_NULL && is_ril_verb(tok) && gen_text.find('!') == std::string::npos) {
-                        if (draft_out.empty()) draft_out.push_back(tok_bang);
-                        else draft_out[0] = tok_bang;
+                        if (is_zero_verb(tok) && tok_close_guil != LLAMA_TOKEN_NULL) {
+                            draft_out = { tok_bang, tok_close_guil };
+                        } else if (is_quoted_verb(tok) && tok_quote != LLAMA_TOKEN_NULL) {
+                            if (draft_out.empty()) {
+                                draft_out = { tok_bang, tok_quote };
+                            } else if (draft_out.size() == 1) {
+                                draft_out[0] = tok_bang;
+                                draft_out.push_back(tok_quote);
+                            } else {
+                                draft_out[0] = tok_bang;
+                                draft_out[1] = tok_quote;
+                            }
+                        } else {
+                            if (draft_out.empty()) draft_out.push_back(tok_bang);
+                            else draft_out[0] = tok_bang;
+                        }
                     } else if (tok_comma != LLAMA_TOKEN_NULL) {
                         int xd = 0, yd = 0; bool sc = false, is2 = false;
                         parse_coord_state(gen_text, xd, sc, yd, is2);
                         if (is2 && !sc && xd == cfg.max_x_digits) {
                             if (draft_out.empty()) draft_out.push_back(tok_comma);
                             else draft_out[0] = tok_comma;
+                        } else if (is2 && sc && xd >= 1 && yd == 3 && tok_close_guil != LLAMA_TOKEN_NULL) {
+                            draft_out = { tok_close_guil };
                         }
                     }
                     // Trim any wasted draft tokens after '»' or completed 3-digit Y coordinate
@@ -1014,9 +1050,19 @@ public:
                         if (is2 && !sc && xd == cfg.max_x_digits && j + 1 < draft_out.size() && tok_comma != LLAMA_TOKEN_NULL) {
                             draft_out[j + 1] = tok_comma;
                         }
-                        if (cfg.early_stop_2coord && is2 && sc && xd >= 1 && yd == 3) {
-                            draft_out.resize(j + 1);
-                            break;
+                        if (is2 && sc && xd >= 1 && yd == 3) {
+                            if (cfg.early_stop_2coord) {
+                                draft_out.resize(j + 1);
+                                break;
+                            } else if (tok_close_guil != LLAMA_TOKEN_NULL) {
+                                if (j + 1 < draft_out.size()) {
+                                    draft_out[j + 1] = tok_close_guil;
+                                    draft_out.resize(j + 2);
+                                } else {
+                                    draft_out.push_back(tok_close_guil);
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -1136,10 +1182,14 @@ public:
         res.tot_ms = now_ms() - t_all0;
         res.ril = gen_text;
 
-        // Build/refresh row-prefix checkpoints ONLY once 100% of background cells are certified clean!
-        // (Never bake a foreground target from Frame 0 into row_ckpts!)
+        // Build/refresh GPU-resident top-row checkpoints immediately on Frame 0 / scene cut so
+        // real desktop apps immediately reuse unchanged top rows (titlebar/toolbar/header) on Step 2+
+        // without waiting for 100% full-screen static certification! Still upgrades to bit-exact bg_embd
+        // whenever 100% clean background certification completes (e.g. Aim Trainer).
         if (cfg.row_ckpt && have_embd_cache && (int) embd_cache.size() == n_img_tok * n_embd_inp) {
-            if (bg_just_completed && !row_ckpt_clean) {
+            if (!have_row_ckpts) {
+                build_row_checkpoints(w, h, embd_cache.data(), rel_pos);
+            } else if (bg_just_completed && !row_ckpt_clean) {
                 build_row_checkpoints(w, h, bg_embd.data(), rel_pos);
                 row_ckpt_clean = true;
             }
@@ -1282,9 +1332,9 @@ int main(int argc, char ** argv) {
         if (!read_exact(stdin, rgb.data(), nbytes)) break;
 
         FrameResult r = eng.infer_rgb((int) w, (int) h, rgb.data());
-        std::printf("{\"ril\":\"%s\",\"cp_ms\":%.2f,\"vit_ms\":%.2f,\"pre_ms\":%.2f,\"dec_ms\":%.2f,\"tot_ms\":%.2f,\"img_tok\":%d,\"gen\":%d,\"acc\":%d,\"draft\":%d}\n",
+        std::printf("{\"ril\":\"%s\",\"cp_ms\":%.2f,\"vit_ms\":%.2f,\"pre_ms\":%.2f,\"dec_ms\":%.2f,\"tot_ms\":%.2f,\"img_tok\":%d,\"rows\":%d,\"gen\":%d,\"acc\":%d,\"draft\":%d}\n",
                     json_escape(r.ril).c_str(), r.cp_ms, r.vit_ms, r.pre_ms, r.dec_ms, r.tot_ms,
-                    r.n_img_tok, r.n_gen, r.n_acc, r.n_drafted);
+                    r.n_img_tok, r.ckpt_rows, r.n_gen, r.n_acc, r.n_drafted);
         std::fflush(stdout);
     }
     return 0;

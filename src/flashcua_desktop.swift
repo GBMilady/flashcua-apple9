@@ -573,13 +573,14 @@ final class DesktopHands {
 // MARK: - Live ScreenCaptureKit Eyes (Window OR Display, Zero Letterboxing)
 
 final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
-    let w: Int
-    let h: Int
+    private(set) var w: Int
+    private(set) var h: Int
     private var stream: SCStream?
     private let q = DispatchQueue(label: "flashcua.desktop.eyes", qos: .userInteractive)
     private let cond = NSCondition()
     private var scaledBGRA: [UInt8]
     private var latestRGB: [UInt8]
+    private var prevRGB: [UInt8]
     private var frameSeq: Int = 0
     private var frameTimeMs: Double = 0.0
     var area: CGRect = .zero
@@ -591,6 +592,19 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         self.h = h
         self.scaledBGRA = [UInt8](repeating: 0, count: w * h * 4)
         self.latestRGB = [UInt8](repeating: 0, count: w * h * 3)
+        self.prevRGB = [UInt8](repeating: 0, count: w * h * 3)
+    }
+
+    func setOutputSize(w newW: Int, h newH: Int) {
+        cond.lock()
+        defer { cond.unlock() }
+        if w == newW && h == newH { return }
+        w = newW
+        h = newH
+        scaledBGRA = [UInt8](repeating: 0, count: newW * newH * 4)
+        latestRGB = [UInt8](repeating: 0, count: newW * newH * 3)
+        prevRGB = [UInt8](repeating: 0, count: newW * newH * 3)
+        frameSeq = 0
     }
 
     func start(windowQuery: String?, windowID: CGWindowID?, displayIndex: Int?) async throws {
@@ -703,14 +717,46 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         defer { cond.unlock() }
         while true {
             if frameSeq > 0 && frameTimeMs >= minTimeMs {
-                return (latestRGB, max(0.0, frameTimeMs - minTimeMs))
+                let out = latestRGB
+                prevRGB = out
+                return (out, max(0.0, frameTimeMs - minTimeMs))
             }
             if !cond.wait(until: deadline) { break }
         }
         if frameSeq > 0 {
-            return (latestRGB, max(0.0, Clock.ms() - minTimeMs))
+            let out = latestRGB
+            prevRGB = out
+            return (out, max(0.0, Clock.ms() - minTimeMs))
         }
         return nil
+    }
+
+    // Change-triggered adaptive settle wakeup: returns as soon as the window visibly repaints
+    // after an action (+30 ms debounce so AppKit finishes drawing the control), capped at maxWaitMs!
+    func waitForRepaint(after actionDoneMs: Double, maxWaitMs: Double) -> Double {
+        let t0 = Clock.ms()
+        let deadline = Date(timeIntervalSinceNow: maxWaitMs / 1000.0)
+        cond.lock()
+        var sawChange = false
+        while true {
+            if frameSeq > 0 && frameTimeMs >= actionDoneMs && latestRGB.count == prevRGB.count {
+                var diffCount = 0
+                for i in stride(from: 0, to: latestRGB.count, by: 24) {
+                    let d = Int(latestRGB[i]) - Int(prevRGB[i])
+                    if d > 10 || d < -10 {
+                        diffCount += 1
+                        if diffCount >= 4 { sawChange = true; break }
+                    }
+                }
+                if sawChange { break }
+            }
+            if !cond.wait(until: deadline) { break }
+        }
+        cond.unlock()
+        if sawChange {
+            usleep(30_000) // Brief 30 ms repaint-completion settle so animations/text finish drawing
+        }
+        return Clock.ms() - t0
     }
 }
 
@@ -828,7 +874,10 @@ if hasFlag("help") || hasFlag("h") {
 
     Engine options:
       --size <WxH>             VLM input resolution (default: 640x384; multiples of 32)
+      --adaptive-res           Start at fast 448x256 (RLT=32) and auto-zoom to 640x384 on noop/retry
       --rlt <K>                Active-cell Sparse-RLT budget (default: 48; 0 = dense)
+      --no-row-ckpt            Disable GPU-resident top-row KV/GDN checkpoints
+      --mmproj-ane             Run vision encoder on H15 ANE MIL (Patch 0096 GGML_ANE_ASYNC_PIPE)
       --max-tok <N>            Max tokens per RIL command (default: 64)
       --no-draft               Disable DFlash2 speculative decoding
       --drafter <path>         Custom DFlash2 drafter GGUF
@@ -872,10 +921,11 @@ guard let taskGoal = opt("task"), !taskGoal.isEmpty else {
     exit(1)
 }
 
-let sizeStr = opt("size") ?? "640x384"
+let adaptiveRes = hasFlag("adaptive-res")
+let sizeStr = opt("size") ?? (adaptiveRes ? "448x256" : "640x384")
 let dims = sizeStr.split(separator: "x").compactMap { Int($0) }
-let capW = dims.count == 2 ? dims[0] : 640
-let capH = dims.count == 2 ? dims[1] : 384
+var capW = dims.count == 2 ? dims[0] : (adaptiveRes ? 448 : 640)
+var capH = dims.count == 2 ? dims[1] : (adaptiveRes ? 256 : 384)
 let windowQuery = opt("window")
 let windowID = opt("window-id").flatMap { UInt32($0) }
 let displayIndex = opt("display").flatMap { Int($0) }
@@ -885,36 +935,26 @@ let runOnce = hasFlag("once")
 let jsonMode = hasFlag("json")
 let maxSteps = runOnce ? 1 : (Int(opt("max-steps") ?? "20") ?? 20)
 let stepDelayMs = Int(opt("step-delay-ms") ?? "250") ?? 250
+let fixedDelay = hasFlag("fixed-delay")
 let postToPidOnly = hasFlag("post-to-pid")
 let keepPointer = hasFlag("no-keep-pointer") ? false : (hasFlag("keep-pointer") || windowQuery != nil || windowID != nil)
 let saveFramesDir = opt("save-frames")
 
 let defaultEnginePath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("flashcua_engine").path
 let enginePath = opt("engine") ?? defaultEnginePath
-let rltBudget = opt("rlt") ?? "48"
+let rltBudget = opt("rlt") ?? (adaptiveRes ? "32" : "48")
 let maxTok = opt("max-tok") ?? "64"
 let noDraft = hasFlag("no-draft")
+let useMmprojAne = hasFlag("mmproj-ane")
 let drafterPath = opt("drafter")
 let mmprojPath = opt("mmproj") ?? "/Volumes/External NVMe/Models/mmproj-Qwen4-35B-A3B-F16.gguf"
 let modelPath = opt("model")
 
 let desktopSysPrompt = """
-Real-time macOS desktop agent. Output ONLY ONE RIL command enclosed in « and » for the current screenshot. No thinking, no prose.
-Coordinates X,Y are normalized integers in 0..999 (0,0 top-left, 999,999 bottom-right).
-Commands:
-«click!X,Y» left click center of element
-«double!X,Y» double click
-«right!X,Y» right click
-«middle!X,Y» middle click
-«move!X,Y» move pointer
-«drag!X1,Y1,X2,Y2» drag from X1,Y1 to X2,Y2
-«scroll!N,X,Y» scroll wheel (N<0 down, N>0 up)
-«type!"text"» type text into focused text field
-«key!cmd,a» press key combo (cmd,ctrl,alt,shift,return,tab,space,escape,backspace,delete,up,down,left,right)
-«noop!» wait one frame
-«done!"summary"» task visibly complete
-«fail!"reason"» cannot complete
-Only click or type on elements visibly present. Call «done!"..."» as soon as the task goal is visibly satisfied on screen.
+macOS desktop agent. Output ONLY ONE RIL command in « » per screenshot. No prose.
+Coords X,Y in 0..999 (0,0 top-left, 999,999 bottom-right).
+Commands: «click!X,Y» «double!X,Y» «right!X,Y» «middle!X,Y» «move!X,Y» «drag!X1,Y1,X2,Y2» «scroll!N,X,Y» (N<0 down, N>0 up) «type!"text"» «key!cmd,a» «noop!» «done!"summary"» «fail!"reason"»
+Act only on visible elements; output «done!"..."» once the goal is visibly complete.
 """
 
 let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "FlashCUA-Apple9 Desktop CUA")
@@ -952,6 +992,7 @@ var engineArgs = [
     "--rlt", rltBudget,
 ]
 if useRowCkpt { engineArgs.append("--row-ckpt") }
+if useMmprojAne { engineArgs.append("--mmproj-ane") }
 if noDraft { engineArgs.append("--no-draft") }
 if let drafterPath { engineArgs += ["--drafter", drafterPath] }
 if let modelPath { engineArgs += ["--model", modelPath] }
@@ -997,11 +1038,13 @@ Thread.detachNewThread {
 
     var history: [String] = []
     var totalMsSum = 0.0
+    var waitMsSum = 0.0
     var stepsRun = 0
     var finalStatus = "max_steps"
     var finalMessage = ""
+    var escalatedHiRes = false
 
-    usleep(120_000) // Let SCStream deliver initial clean frame
+    usleep(100_000) // Let SCStream deliver initial clean frame
 
     for stepIdx in 1...maxSteps {
         if isAborted() {
@@ -1024,12 +1067,12 @@ Thread.detachNewThread {
             try? ppmData.write(to: URL(fileURLWithPath: ppmPath))
         }
 
-        var postNote = ""
+        // Ultra-terse post-image action history (~15-35 tokens, keeps prefill flat & GPU row_ckpts hot!)
+        let postNote: String
         if !history.isEmpty {
-            let recent = history.suffix(8).joined(separator: "\n")
-            postNote = "\nRecent actions already executed:\n\(recent)\nInspect the current screenshot and output the next single RIL command (or «done!\"...\"» if visibly complete)."
+            postNote = "\nDone: \(history.suffix(6).joined(separator: " > "))\nNext:"
         } else {
-            postNote = "\nInspect the screenshot and output the first single RIL command."
+            postNote = "\nNext:"
         }
 
         guard let res = client.infer(w: capW, h: capH, rgb: frame.rgb, postNote: postNote, resetCache: false),
@@ -1044,6 +1087,7 @@ Thread.detachNewThread {
         let decMs = res["dec_ms"] as? Double ?? 0
         let totMs = res["tot_ms"] as? Double ?? 0
         let imgTok = res["img_tok"] as? Int ?? 0
+        let ckptRows = res["rows"] as? Int ?? 0
         totalMsSum += totMs
         stepsRun += 1
 
@@ -1060,6 +1104,9 @@ Thread.detachNewThread {
                 "action": desc,
                 "error": errMsg ?? "",
                 "dry_run": dryRun,
+                "size": "\(capW)x\(capH)",
+                "img_tok": imgTok,
+                "rows": ckptRows,
                 "vit_ms": vitMs,
                 "pre_ms": preMs,
                 "dec_ms": decMs,
@@ -1070,22 +1117,27 @@ Thread.detachNewThread {
             }
         } else {
             let modeTag = dryRun ? "DRY " : "EXEC"
-            print(String(format: "  [%02d/%02d] %@ | %5.1f ms (vit=%4.1f[%3dt] pre=%5.1f dec=%5.1f) | %-24@ | %@",
-                         stepIdx, maxSteps, modeTag, totMs, vitMs, imgTok, preMs, decMs, ril, desc))
+            print(String(format: "  [%02d/%02d] %@ | %5.1f ms (vit=%4.1f[%3dt] pre=%5.1f[r%02d] dec=%5.1f) | %-24@ | %@",
+                         stepIdx, maxSteps, modeTag, totMs, vitMs, imgTok, preMs, ckptRows, decMs, ril, desc))
         }
 
         if let errMsg {
             if !jsonMode { print("           [!] RIL validation error: \(errMsg)") }
-            history.append("\(stepIdx). \(ril) -> ERROR: \(errMsg)")
+            history.append("\(ril)[ERR:\(errMsg)]")
+            if adaptiveRes && !escalatedHiRes {
+                capW = 640; capH = 384; eyes.setOutputSize(w: 640, h: 384); escalatedHiRes = true
+                if !jsonMode { print("           [↑] Adaptive zoom -> 640x384") }
+                usleep(60_000)
+            }
             continue
         }
 
         guard let step = firstStep else {
-            history.append("\(stepIdx). \(ril) -> ERROR: no RIL command found")
+            history.append("\(ril)[ERR:unparsed]")
             continue
         }
 
-        // Check terminal events first
+        // Check terminal / noop events
         if case .event(let name, let args, _) = step {
             if name == "done" {
                 hands.letGo()
@@ -1099,6 +1151,13 @@ Thread.detachNewThread {
                 finalMessage = args.first ?? ""
                 break
             }
+            if (name == "noop" || name == "wait") && adaptiveRes && !escalatedHiRes {
+                capW = 640; capH = 384; eyes.setOutputSize(w: 640, h: 384); escalatedHiRes = true
+                if !jsonMode { print("           [↑] Adaptive zoom -> 640x384 on \(name)") }
+                usleep(60_000)
+                history.append(ril)
+                continue
+            }
         }
 
         if confirmEach && !dryRun {
@@ -1106,27 +1165,35 @@ Thread.detachNewThread {
             let ans = (readLine() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if ans == "q" { finalStatus = "aborted"; break }
             if ans != "y" {
-                history.append("\(stepIdx). \(ril) -> SKIPPED by user")
+                history.append("\(ril)[SKIP]")
                 continue
             }
         }
 
         if !dryRun {
             hands.perform(step)
-            usleep(UInt32(max(20, stepDelayMs) * 1000))
+            let tActDone = Clock.ms()
+            if fixedDelay {
+                usleep(UInt32(max(20, stepDelayMs) * 1000))
+                waitMsSum += Double(max(20, stepDelayMs))
+            } else {
+                let wMs = eyes.waitForRepaint(after: tActDone, maxWaitMs: Double(max(50, stepDelayMs)))
+                waitMsSum += wMs
+            }
         }
-        history.append("\(stepIdx). \(ril) (\(desc))")
+        history.append(ril)
     }
 
     hands.letGo()
     let meanMs = totalMsSum / Double(max(1, stepsRun))
+    let meanWaitMs = waitMsSum / Double(max(1, stepsRun))
     if !jsonMode {
         print("\n================ FLASHCUA-APPLE9 DESKTOP SUMMARY ================")
         print("  Status   : \(finalStatus)\(finalMessage.isEmpty ? "" : " — \(finalMessage)")")
-        print(String(format: "  Steps    : %d | Mean latency: %.1f ms/step", stepsRun, meanMs))
+        print(String(format: "  Steps    : %d | Mean infer: %.1f ms/step | Mean repaint settle: %.1f ms", stepsRun, meanMs, meanWaitMs))
         print("=================================================================")
     } else {
-        let sum: [String: Any] = ["summary": true, "status": finalStatus, "message": finalMessage, "steps": stepsRun, "mean_ms": meanMs]
+        let sum: [String: Any] = ["summary": true, "status": finalStatus, "message": finalMessage, "steps": stepsRun, "mean_ms": meanMs, "mean_wait_ms": meanWaitMs]
         if let jd = try? JSONSerialization.data(withJSONObject: sum), let js = String(data: jd, encoding: .utf8) {
             print(js)
         }

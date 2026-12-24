@@ -11,11 +11,11 @@ This guide explains how **Nei-chan** (`qwen` / `Qwen4-35B-A3B-Cyber`) can drive 
   ```bash
   qwen4-ctl status   # Should show: engine : COLD (0 B RAM/GPU)
   ```
-- **Model Assets (on `/Volumes/External NVMe/Models/`):**
-  - Target VLM: `$HOME/.local/share/qwen4-engine/models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf`
+- **Model Assets (on `/Volumes/External NVMe/Models/` — published on [`Kirtaner/FlashCUA-Apple9-DFlash2-RIL`](https://huggingface.co/Kirtaner/FlashCUA-Apple9-DFlash2-RIL)):**
+  - Target VLM (unmodified full-intelligence): `$HOME/.local/share/qwen4-engine/models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf`
   - Vision Encoder (Metal F16): `/Volumes/External NVMe/Models/mmproj-Qwen4-35B-A3B-F16.gguf`
-  - Merged RIL DFlash2 v2 Drafter (zero LoRA overhead): `/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-RIL-v2-Q8_0.gguf`
-  - Standalone 7.35 MB RIL v2 LoRA (hot-swappable): `/Volumes/External NVMe/Models/dflash2_ril_v2_lora.gguf`
+  - Multi-Verb Desktop CUA Merged Drafter (`v3`, default for `run_desktop.sh`): `/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-RIL-v3-Q8_0.gguf` (standalone LoRA: `dflash2_ril_v3_lora.gguf`, 7.0 MiB)
+  - Aim Trainer Speed-Record Merged Drafter (`v2`, default for `run_aim.sh`): `/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-RIL-v2-Q8_0.gguf` (standalone LoRA: `dflash2_ril_v2_lora.gguf`, 7.0 MiB)
 
 ---
 
@@ -33,8 +33,11 @@ make all
 # Safe zero-click preview (--dry-run --once) against any macOS window:
 ./scripts/run_desktop.sh --window "Google Chrome" --dry-run --once --task "Click the green Code button"
 
-# Interactive multi-step desktop control with per-action confirmation:
+# Interactive multi-step desktop control with per-action confirmation (640x384 crisp default):
 ./scripts/run_desktop.sh --window "Notes" --confirm --task "Create a note and write hello"
+
+# Fast adaptive resolution (448x256 RLT=32 -> 582-709 ms/step, auto-zooms to 640x384 on noop/retry):
+./scripts/run_desktop.sh --window "Notes" --adaptive-res --confirm --task "Create a note and write hello"
 
 # Programmatic single-step JSON mode (ideal as a tool call from Nei-chan's own loop):
 ./scripts/run_desktop.sh --window "Safari" --once --json --task "Click the address bar"
