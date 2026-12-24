@@ -43,11 +43,12 @@ make all
 ./scripts/run_desktop.sh --window "Safari" --once --json --task "Click the address bar"
 ```
 
-### Built-In Safety Guardrails
+### Built-In Safety & Real-App Reliability Guardrails
 - **Global `ESC` Emergency Stop:** Pressing `Escape` anytime immediately releases all held keys/buttons (`letGo()`) and halts the loop (synthetic `DesktopHands.mark` events are ignored so agent `key!escape` never self-triggers).
-- **Strict Target Clamping:** Normalized `0..999` coordinates are clamped inside the captured window/display `CGRect`—actions cannot escape the scoped target.
-- **Monitor #2 Default & `--keep-pointer`:** `--display` defaults to Monitor #2 (`1`) when present, and `--window` mode snaps the user's cursor back after clicks by default (`--no-keep-pointer` to disable).
-- **`--dry-run` / `--confirm` / `--max-steps` / `--post-to-pid`:** Full inspection, step-by-step confirmation, bounded episode length (default `20`), and optional PID-targeted event injection.
+- **Strict Target Clamping & Monitor #2 Default:** Normalized `0..999` coordinates are clamped inside the captured window/display `CGRect`; `--display` defaults to Monitor #2 (`1`), and `--window` mode snaps the user's cursor back (`--keep-pointer`) after clicks/double-clicks.
+- **Auto Aspect-Preserving VLM Grid:** Unless `--size` is pinned explicitly, automatically selects a `32`-aligned VLM grid matching the captured window's exact aspect ratio (e.g. `416×576` for portrait Calculator, `608×416` for TextEdit/Terminal, `576×416` for Safari) so narrow/portrait apps are never distorted.
+- **Repaint Stabilization & `[NO_CHANGE]` Loop Breaker:** Waits for page loads / folder opens to stabilize after `key!return` and `double!`, tags zero-diff clicks with `[NO_CHANGE]` to prevent greedy loops (and auto-zooms in `--adaptive-res`), and accepts both comma (`key!cmd,b`) and plus (`key!cmd+b`) modifier chords.
+- **Live 6-App Real-World Battery:** Run `./scripts/run_real_battery.sh` to verify Calculator, Finder (`double!`), TextEdit (`cmd+a`/`cmd+b`), Terminal (`zsh` OCR), Safari Wikipedia (`scroll!`), and live `humanbenchmark.com/tests/aim` end-to-end on Monitor #2.
 
 ### Live Verification Sandbox (Monitor #2)
 Run the included native AppKit multi-widget verification app on Monitor #2 to end-to-end test `click` + Unicode `type` + checkbox + `Submit` + visual `done!` termination:

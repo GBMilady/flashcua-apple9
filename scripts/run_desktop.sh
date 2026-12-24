@@ -20,8 +20,11 @@ export LLAMA_DFLASH2_BYPASS=0
 
 DRAFTER_V3="/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-RIL-v3-Q8_0.gguf"
 ARGS=()
-if [[ " $* " != *" --adaptive-res "* ]]; then
-  ARGS+=(--size "${FLASHCUA_SIZE:-640x384}" --rlt "${FLASHCUA_RLT:-48}")
+if [[ -n "${FLASHCUA_SIZE:-}" && " $* " != *" --size "* && " $* " != *" --adaptive-res "* ]]; then
+  ARGS+=(--size "$FLASHCUA_SIZE")
+fi
+if [[ -n "${FLASHCUA_RLT:-}" && " $* " != *" --rlt "* ]]; then
+  ARGS+=(--rlt "$FLASHCUA_RLT")
 fi
 if [[ -f "$DRAFTER_V3" && " $* " != *" --drafter "* ]]; then
   ARGS+=(--drafter "$DRAFTER_V3")

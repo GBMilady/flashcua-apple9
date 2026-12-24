@@ -31,6 +31,7 @@ Measured on a single **Apple M3 Pro 36 GB** laptop using CMU FlashCUA's exact `9
 | **Strike 4** | H15 ANE Sparse-RLT ViT (`--mmproj-ane`, `GGML_ANE_MMPROJ=1`, re-tested with Patch 0096 `GGML_ANE_ASYNC_PIPE=1`) | **`220.3 ms`** (`K=32`) / **`331.7–384.5 ms`** (`K=48` w/ Patch 0096) vs **`38.2–56.1 ms`** on G15S Metal (`6×–8×` slower) | **REJECTED (Metal wins)** |
 | **Strike 5** | Full Live macOS Desktop CUA (`bin/flashcua_desktop` + `bin/flashcua_sandbox` + post-image suffix history `flags & 2`) on unmodified `Q4_K_M` | **5/5 zero-error live multi-step workflow** (`click` → `type!"hello nei-chan"` → `click` checkbox → `click` Submit → `done!`) on Monitor #2 via real `ScreenCaptureKit` + `CGEvent`; post-image history keeps Chunk 0 frozen (`vit` `665 → 83.4–90.7 ms`) | **KEEP (Shipped Live!)** |
 | **Strike 6** | Desktop Overdrive: Frame-0 incremental GPU top-row checkpoints (`r03`–`r11`), compact post-image history, extended lossless grammar polishing (`!"`/`!»`/`»`), **Multi-Verb `DFlash2-RIL v3`** (`mean_len` `1.000 → 3.542`), change-triggered `NSCondition` repaint settle (`300 → 82–87 ms`), & `--adaptive-res` | **`640×384`:** **`963.9–977.0 ms` mean** (**`745.2 ms` steady**, `pre=182.3 ms` on `[r11]`, `vit=56.1 ms`) + **`87.1 ms` settle** (5/5 zero-error!). **`--adaptive-res` (`448×256`):** **`709.5 ms` mean / `582.6 ms` min** (`39.9 ms` ViT) + **`82.2 ms` settle** (`1.83×` faster wall-clock!) | **KEEP (Core Win)** |
+| **Real-App Hardening** | Auto aspect-preserving VLM grid (`240`-tok budget), `CGWarpMouseCursorPosition` cross-monitor click/double-click fidelity, `[NO_CHANGE]` greedy loop-breaker, repaint-stabilization settle for `Return`/`double!`, and `+`-chord key normalization (`cmd+b` == `cmd,b`) | **Live 6-App macOS Battery (Monitor #2):** **TextEdit** 5/5 (`900.5 ms`, `Helvetica-Bold`), **Terminal** 4/4 (`925.7 ms`, `606.7 ms` `[r10]`), **Finder** 2/2 (`double!` → `FOUND_ME_42.txt`), **Safari Wikipedia** 5/5 (`click`→`type`→`Return`→`scroll!`→`October 2023`), **Safari `humanbenchmark.com/tests/aim`** (`499.1 ms` min, `695.0 ms` mean), **Calculator** (native portrait `416×576` dead-center button hits) | **KEEP (Shipped Live!)** |
 | **Ablation** | `mmproj-Q8_0` vs `mmproj-F16` & `Q4F16` drafter vs `Q8_0+F16` drafter | `mmproj-F16` matched `Q8_0` speed (`52.9` vs `53.2 ms`) with higher accuracy (`9/9` vs `8/9`); `Q8_0+F16` drafter beat `Q4F16` by ~35 ms/frame | **KEEP `F16` ViT + `Q8_0+F16` Drafter** |
 
 ---
@@ -47,7 +48,8 @@ flashcua-apple9/
 │   ├── flashcua_aim.swift      # Native macOS ScreenCaptureKit + Accelerate SIMD + CGEvent Aim Trainer (Monitor #2)
 │   └── harvest_ril_df2d.cpp    # Full-span (seq_len=147) vision-conditioned RIL dataset harvester for DFlash2 LoRA
 ├── scripts/
-│   ├── run_desktop.sh          # Live macOS Desktop CUA launcher (window/display capture + full RIL + safety guardrails)
+│   ├── run_desktop.sh          # Live macOS Desktop CUA launcher (auto-aspect, full RIL, safety guardrails)
+│   ├── run_real_battery.sh     # Live 6-app real-world macOS CUA battery on Monitor #2 (OS ground-truth checks)
 │   ├── run_aim.sh              # Live Monitor #2 Aim Trainer launcher with tuned G15S Metal + DFlash2-RIL v2 env
 │   └── run_bench.sh            # Offline synthetic benchmark launcher
 └── docs/

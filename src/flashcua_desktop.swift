@@ -206,11 +206,12 @@ final class DesktopHands {
         case "drag": return numbers(4...4, "X1,Y1,X2,Y2")
         case "scroll": return (a.count == 1 || a.count == 3) ? numbers(1...3, "N or N,X,Y") : "scroll takes N or N,X,Y"
         case "key", "keydown":
-            return a.isEmpty ? "\(n) needs a key name" : a.first {
+            let expanded = expandKeyArgs(a)
+            return expanded.isEmpty ? "\(n) needs a key name" : expanded.first {
                 modifiers[$0.lowercased()] == nil && codes[$0.lowercased()] == nil && character($0) == nil
             }.map { "unknown key \($0)" }
         case "keyup":
-            return a.first {
+            return expandKeyArgs(a).first {
                 modifiers[$0.lowercased()] == nil && codes[$0.lowercased()] == nil && character($0) == nil
             }.map { "unknown key \($0)" }
         case "mousedown", "mouseup": return a.isEmpty ? nil : numbers(2...2, "X,Y")
@@ -254,7 +255,8 @@ final class DesktopHands {
             }
             if let savedCursor, !mouseHeld,
                ["click", "right", "middle", "double", "double_click", "triple", "drag", "scroll"].contains(name) {
-                usleep(40_000)
+                let settleUs: UInt32 = (name == "double" || name == "double_click" || name == "triple") ? 110_000 : 55_000
+                usleep(settleUs)
                 CGWarpMouseCursorPosition(savedCursor)
                 CGAssociateMouseAndMouseCursorPosition(1)
             }
@@ -314,14 +316,18 @@ final class DesktopHands {
             (.otherMouseDown, .otherMouseUp)
         if let p {
             at = p
+            if !postToPidOnly {
+                CGWarpMouseCursorPosition(p)
+                CGAssociateMouseAndMouseCursorPosition(1)
+            }
             mouse(.mouseMoved, .left, 0, f)
-            gap(4)
+            gap(10)
         }
         for k in 1...n {
             mouse(d, b, Int64(k), f)
-            gap(8)
+            gap(12)
             mouse(u, b, Int64(k), f)
-            if k < n { gap(25) }
+            if k < n { gap(35) }
         }
     }
 
@@ -371,12 +377,12 @@ final class DesktopHands {
             }
         case "key":
             ensureTargetFocused()
-            press(a)
+            press(DesktopHands.expandKeyArgs(a))
         case "keydown":
             ensureTargetFocused()
-            keyDown(a)
+            keyDown(DesktopHands.expandKeyArgs(a))
         case "keyup":
-            keyUp(a)
+            keyUp(DesktopHands.expandKeyArgs(a))
         case "done", "fail":
             letGo()
         default:
@@ -506,6 +512,21 @@ final class DesktopHands {
                 typeUnicode(x)
             }
         }
+    }
+
+    static func expandKeyArgs(_ a: [String]) -> [String] {
+        var out: [String] = []
+        for raw in a {
+            if raw.count > 1 && raw.contains("+") {
+                for part in raw.split(separator: "+") {
+                    let s = part.trimmingCharacters(in: .whitespaces)
+                    if !s.isEmpty { out.append(s) }
+                }
+            } else {
+                out.append(raw)
+            }
+        }
+        return out
     }
 
     static let modifiers: [String: CGEventFlags] = [
@@ -731,32 +752,47 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         return nil
     }
 
-    // Change-triggered adaptive settle wakeup: returns as soon as the window visibly repaints
-    // after an action (+30 ms debounce so AppKit finishes drawing the control), capped at maxWaitMs!
-    func waitForRepaint(after actionDoneMs: Double, maxWaitMs: Double) -> Double {
+    // Change-triggered adaptive settle wakeup: returns (waitedMs, sawChange) as soon as the window
+    // visibly repaints after an action. When stabilize=true (e.g. after key!return or double!),
+    // waits for ongoing animations/page-loads to finish painting (quiet window) before returning!
+    func waitForRepaint(after actionDoneMs: Double, maxWaitMs: Double, stabilize: Bool = false) -> (ms: Double, changed: Bool) {
         let t0 = Clock.ms()
-        let deadline = Date(timeIntervalSinceNow: maxWaitMs / 1000.0)
+        let firstBudget = stabilize ? max(maxWaitMs, 1100.0) : maxWaitMs
+        let deadline = Date(timeIntervalSinceNow: firstBudget / 1000.0)
         cond.lock()
         var sawChange = false
+        var lastChangeMs = t0
+        var lastSnapshot = prevRGB
+        let quietMs = 240.0
         while true {
-            if frameSeq > 0 && frameTimeMs >= actionDoneMs && latestRGB.count == prevRGB.count {
+            if frameSeq > 0 && frameTimeMs >= actionDoneMs && latestRGB.count == lastSnapshot.count {
                 var diffCount = 0
                 for i in stride(from: 0, to: latestRGB.count, by: 24) {
-                    let d = Int(latestRGB[i]) - Int(prevRGB[i])
+                    let d = Int(latestRGB[i]) - Int(lastSnapshot[i])
                     if d > 10 || d < -10 {
                         diffCount += 1
-                        if diffCount >= 4 { sawChange = true; break }
+                        if diffCount >= 4 { break }
                     }
                 }
-                if sawChange { break }
+                if diffCount >= 4 {
+                    sawChange = true
+                    lastChangeMs = Clock.ms()
+                    lastSnapshot = latestRGB
+                    if !stabilize { break }
+                } else if stabilize && sawChange && (Clock.ms() - lastChangeMs) >= quietMs {
+                    break
+                }
             }
-            if !cond.wait(until: deadline) { break }
+            let waitUntil = stabilize ? min(deadline, Date(timeIntervalSinceNow: 0.08)) : deadline
+            _ = cond.wait(until: waitUntil)
+            if Date() >= deadline { break }
+            if stabilize && sawChange && (Clock.ms() - lastChangeMs) >= quietMs { break }
         }
         cond.unlock()
-        if sawChange {
-            usleep(30_000) // Brief 30 ms repaint-completion settle so animations/text finish drawing
+        if sawChange && !stabilize {
+            usleep(35_000) // Brief repaint-completion settle so AppKit/WebKit finishes drawing controls
         }
-        return Clock.ms() - t0
+        return (Clock.ms() - t0, sawChange)
     }
 }
 
@@ -873,9 +909,9 @@ if hasFlag("help") || hasFlag("h") {
       --json                   Emit one JSON record per step on stdout
 
     Engine options:
-      --size <WxH>             VLM input resolution (default: 640x384; multiples of 32)
-      --adaptive-res           Start at fast 448x256 (RLT=32) and auto-zoom to 640x384 on noop/retry
-      --rlt <K>                Active-cell Sparse-RLT budget (default: 48; 0 = dense)
+      --size <WxH>             Explicit VLM input resolution (default: auto aspect-matched ~240 tokens)
+      --adaptive-res           Start at fast ~112-token aspect-matched grid and auto-zoom to ~240 tokens on noop/retry
+      --rlt <K>                Active-cell Sparse-RLT budget (default: auto ~20% of grid; 0 = dense)
       --no-row-ckpt            Disable GPU-resident top-row KV/GDN checkpoints
       --mmproj-ane             Run vision encoder on H15 ANE MIL (Patch 0096 GGML_ANE_ASYNC_PIPE)
       --max-tok <N>            Max tokens per RIL command (default: 64)
@@ -922,10 +958,17 @@ guard let taskGoal = opt("task"), !taskGoal.isEmpty else {
 }
 
 let adaptiveRes = hasFlag("adaptive-res")
-let sizeStr = opt("size") ?? (adaptiveRes ? "448x256" : "640x384")
-let dims = sizeStr.split(separator: "x").compactMap { Int($0) }
-var capW = dims.count == 2 ? dims[0] : (adaptiveRes ? 448 : 640)
-var capH = dims.count == 2 ? dims[1] : (adaptiveRes ? 256 : 384)
+let explicitSize = opt("size")
+let explicitRlt = opt("rlt")
+func computeAspectGrid(area: CGRect, targetTokens: Int) -> (Int, Int) {
+    let aspect = max(0.35, min(3.0, Double(area.width) / max(1.0, Double(area.height))))
+    let gw = max(6, min(28, Int((sqrt(Double(targetTokens) * aspect)).rounded())))
+    let gh = max(6, min(24, Int((Double(targetTokens) / Double(gw)).rounded())))
+    return (gw * 32, gh * 32)
+}
+let initialDims = explicitSize?.split(separator: "x").compactMap { Int($0) }
+var capW = (initialDims?.count == 2) ? initialDims![0] : (adaptiveRes ? 448 : 640)
+var capH = (initialDims?.count == 2) ? initialDims![1] : (adaptiveRes ? 256 : 384)
 let windowQuery = opt("window")
 let windowID = opt("window-id").flatMap { UInt32($0) }
 let displayIndex = opt("display").flatMap { Int($0) }
@@ -942,7 +985,7 @@ let saveFramesDir = opt("save-frames")
 
 let defaultEnginePath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("flashcua_engine").path
 let enginePath = opt("engine") ?? defaultEnginePath
-let rltBudget = opt("rlt") ?? (adaptiveRes ? "32" : "48")
+let rltBudget = explicitRlt ?? (adaptiveRes ? "32" : "48")
 let maxTok = opt("max-tok") ?? "64"
 let noDraft = hasFlag("no-draft")
 let useMmprojAne = hasFlag("mmproj-ane")
@@ -954,7 +997,7 @@ let desktopSysPrompt = """
 macOS desktop agent. Output ONLY ONE RIL command in « » per screenshot. No prose.
 Coords X,Y in 0..999 (0,0 top-left, 999,999 bottom-right).
 Commands: «click!X,Y» «double!X,Y» «right!X,Y» «middle!X,Y» «move!X,Y» «drag!X1,Y1,X2,Y2» «scroll!N,X,Y» (N<0 down, N>0 up) «type!"text"» «key!cmd,a» «noop!» «done!"summary"» «fail!"reason"»
-Act only on visible elements; output «done!"..."» once the goal is visibly complete.
+Act only on visible elements. NEVER call «done!» until EVERY step of the task is visibly complete on screen.
 """
 
 let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "FlashCUA-Apple9 Desktop CUA")
@@ -1022,7 +1065,27 @@ Thread.detachNewThread {
         exit(1)
     }
 
+    // Auto aspect-preserving VLM grid when --size was not explicitly fixed (prevents portrait/narrow
+    // windows like Calculator from being stretched horizontally into 640x384!).
+    if explicitSize == nil {
+        let targetTok = adaptiveRes ? 112 : 240
+        let (autoW, autoH) = computeAspectGrid(area: eyes.area, targetTokens: targetTok)
+        if autoW != capW || autoH != capH {
+            capW = autoW; capH = autoH
+            eyes.setOutputSize(w: capW, h: capH)
+        }
+    }
+
     let hands = DesktopHands(area: { eyes.area }, targetPid: eyes.targetPid, postToPidOnly: postToPidOnly, dry: dryRun, keepPointer: keepPointer)
+
+    // Activate target window app once at startup (when not dry-run / post-to-pid) so even the
+    // very first click registers directly on macOS controls instead of being eaten by focus activation.
+    if !dryRun && !postToPidOnly, let pid = eyes.targetPid {
+        DispatchQueue.main.sync {
+            _ = NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+        }
+        usleep(120_000)
+    }
 
     if !jsonMode {
         print("FlashCUA-Apple9 Live Desktop CUA")
@@ -1043,8 +1106,10 @@ Thread.detachNewThread {
     var finalStatus = "max_steps"
     var finalMessage = ""
     var escalatedHiRes = false
+    var lastRilNoChange = ""
+    var repeatNoChangeCount = 0
 
-    usleep(100_000) // Let SCStream deliver initial clean frame
+    usleep(120_000) // Let SCStream deliver initial clean frame
 
     for stepIdx in 1...maxSteps {
         if isAborted() {
@@ -1068,9 +1133,13 @@ Thread.detachNewThread {
         }
 
         // Ultra-terse post-image action history (~15-35 tokens, keeps prefill flat & GPU row_ckpts hot!)
-        let postNote: String
+        var postNote: String
         if !history.isEmpty {
-            postNote = "\nDone: \(history.suffix(6).joined(separator: " > "))\nNext:"
+            postNote = "\nDone: \(history.suffix(6).joined(separator: " > "))"
+            if repeatNoChangeCount >= 2 {
+                postNote += "\nNote: previous action had NO effect on screen; re-check screenshot and adjust coordinates or use a different action."
+            }
+            postNote += "\nNext:"
         } else {
             postNote = "\nNext:"
         }
@@ -1125,8 +1194,9 @@ Thread.detachNewThread {
             if !jsonMode { print("           [!] RIL validation error: \(errMsg)") }
             history.append("\(ril)[ERR:\(errMsg)]")
             if adaptiveRes && !escalatedHiRes {
-                capW = 640; capH = 384; eyes.setOutputSize(w: 640, h: 384); escalatedHiRes = true
-                if !jsonMode { print("           [↑] Adaptive zoom -> 640x384") }
+                let (hiW, hiH) = computeAspectGrid(area: eyes.area, targetTokens: 240)
+                capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true
+                if !jsonMode { print("           [↑] Adaptive zoom -> \(capW)x\(capH)") }
                 usleep(60_000)
             }
             continue
@@ -1152,8 +1222,9 @@ Thread.detachNewThread {
                 break
             }
             if (name == "noop" || name == "wait") && adaptiveRes && !escalatedHiRes {
-                capW = 640; capH = 384; eyes.setOutputSize(w: 640, h: 384); escalatedHiRes = true
-                if !jsonMode { print("           [↑] Adaptive zoom -> 640x384 on \(name)") }
+                let (hiW, hiH) = computeAspectGrid(area: eyes.area, targetTokens: 240)
+                capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true
+                if !jsonMode { print("           [↑] Adaptive zoom -> \(capW)x\(capH) on \(name)") }
                 usleep(60_000)
                 history.append(ril)
                 continue
@@ -1173,15 +1244,44 @@ Thread.detachNewThread {
         if !dryRun {
             hands.perform(step)
             let tActDone = Clock.ms()
+            let needsStabilize: Bool = {
+                if case .event(let name, let args, _) = step {
+                    if name == "double" || name == "double_click" { return true }
+                    if name == "key" && args.contains(where: { $0.lowercased() == "return" || $0.lowercased() == "enter" }) { return true }
+                }
+                return false
+            }()
+            var sawChange = true
             if fixedDelay {
                 usleep(UInt32(max(20, stepDelayMs) * 1000))
                 waitMsSum += Double(max(20, stepDelayMs))
             } else {
-                let wMs = eyes.waitForRepaint(after: tActDone, maxWaitMs: Double(max(50, stepDelayMs)))
-                waitMsSum += wMs
+                let res = eyes.waitForRepaint(after: tActDone, maxWaitMs: Double(max(50, stepDelayMs)), stabilize: needsStabilize)
+                waitMsSum += res.ms
+                sawChange = res.changed
             }
+            let isPassive: Bool = {
+                if case .event(let name, _, _) = step { return name == "noop" || name == "wait" || name == "move" }
+                return false
+            }()
+            if !sawChange && !isPassive {
+                if ril == lastRilNoChange { repeatNoChangeCount += 1 }
+                else { lastRilNoChange = ril; repeatNoChangeCount = 1 }
+                history.append("\(ril)[NO_CHANGE]")
+                if adaptiveRes && !escalatedHiRes && repeatNoChangeCount >= 2 {
+                    let (hiW, hiH) = computeAspectGrid(area: eyes.area, targetTokens: 240)
+                    capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true
+                    if !jsonMode { print("           [↑] Adaptive zoom -> \(capW)x\(capH) after repeated [NO_CHANGE]") }
+                    usleep(60_000)
+                }
+            } else {
+                lastRilNoChange = ""
+                repeatNoChangeCount = 0
+                history.append(ril)
+            }
+        } else {
+            history.append(ril)
         }
-        history.append(ril)
     }
 
     hands.letGo()
