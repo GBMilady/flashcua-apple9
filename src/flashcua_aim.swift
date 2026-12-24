@@ -131,7 +131,7 @@ final class LiveEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     let capSrcH = 272
     private var stream: SCStream?
     private let q = DispatchQueue(label: "flashcua.eyes", qos: .userInteractive)
-    private let lock = NSLock()
+    private let cond = NSCondition()
     private var scaledBGRA: [UInt8]
     private var latestRGB: [UInt8]
     private var prevRGB: [UInt8]
@@ -193,42 +193,32 @@ final class LiveEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         let srcStride = CVPixelBufferGetBytesPerRow(pb)
         let ts = Clock.ms()
 
-        lock.lock()
+        cond.lock()
         scaledBGRA.withUnsafeMutableBufferPointer { dstB in
             var srcBuf = vImage_Buffer(data: base, height: vImagePixelCount(srcH), width: vImagePixelCount(srcW), rowBytes: srcStride)
             var dstBuf = vImage_Buffer(data: dstB.baseAddress!, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
             vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
 
-            let src = dstB.baseAddress!
             latestRGB.withUnsafeMutableBufferPointer { rgbBuf in
-                let dst = rgbBuf.baseAddress!
-                var k = 0
-                let n = w * h
-                for i in 0..<n {
-                    let p = i * 4
-                    dst[k]     = src[p + 2] // R
-                    dst[k + 1] = src[p + 1] // G
-                    dst[k + 2] = src[p + 0] // B
-                    k += 3
-                }
+                var outRGB = vImage_Buffer(data: rgbBuf.baseAddress!, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 3)
+                vImageConvert_BGRA8888toRGB888(&dstBuf, &outRGB, vImage_Flags(kvImageNoFlags))
             }
         }
         frameSeq += 1
         frameTimeMs = ts
-        lock.unlock()
+        cond.broadcast()
+        cond.unlock()
     }
 
     // Wait until a frame captured AFTER minTimeMs arrives AND differs from previous frame (target redrawn!)
     func waitFreshFrame(after minTimeMs: Double, requireChange: Bool, timeoutMs: Double = 300.0) -> (rgb: [UInt8], capMs: Double)? {
-        let deadline = Clock.ms() + timeoutMs
-        while Clock.ms() < deadline {
-            lock.lock()
-            let seq = frameSeq
-            let ts = frameTimeMs
-            if seq > 0 && ts >= minTimeMs {
+        let deadlineDate = Date(timeIntervalSinceNow: timeoutMs / 1000.0)
+        cond.lock()
+        defer { cond.unlock() }
+        while true {
+            if frameSeq > 0 && frameTimeMs >= minTimeMs {
                 var changed = !requireChange
                 if requireChange {
-                    // Sample every 16th byte for ultra-fast (<0.05 ms) change detection
                     var diffCount = 0
                     for i in stride(from: 0, to: latestRGB.count, by: 12) {
                         let d = Int(latestRGB[i]) - Int(prevRGB[i])
@@ -241,20 +231,14 @@ final class LiveEyes: NSObject, SCStreamOutput, SCStreamDelegate {
                 if changed {
                     let out = latestRGB
                     prevRGB = latestRGB
-                    lock.unlock()
-                    return (out, ts - minTimeMs)
+                    return (out, frameTimeMs - minTimeMs)
                 }
             }
-            lock.unlock()
-            usleep(500) // 0.5 ms poll
+            if !cond.wait(until: deadlineDate) { break }
         }
-        // Fallback: return latest frame
-        lock.lock()
         let out = latestRGB
         prevRGB = latestRGB
-        let ts = frameTimeMs
-        lock.unlock()
-        return (out, max(0, ts - minTimeMs))
+        return (out, max(0, frameTimeMs - minTimeMs))
     }
 }
 
@@ -284,8 +268,8 @@ final class EngineClient {
         env["LLAMA_MULTI_SLOT_GRAPH"] = "1"
         env["LLAMA_DFLASH_INJECT_SLOTS"] = "1"
         env["LLAMA_DFLASH2_BLOCK_SIZE"] = env["LLAMA_DFLASH2_BLOCK_SIZE"] ?? "12"
-        env["LLAMA_DFLASH2_TAU"] = env["LLAMA_DFLASH2_TAU"] ?? "0.22"
-        env["LLAMA_DFLASH2_CONF_TEMP"] = env["LLAMA_DFLASH2_CONF_TEMP"] ?? "1.00"
+        env["LLAMA_DFLASH2_TAU"] = env["LLAMA_DFLASH2_TAU"] ?? "0.08"
+        env["LLAMA_DFLASH2_CONF_TEMP"] = env["LLAMA_DFLASH2_CONF_TEMP"] ?? "0.85"
         env["LLAMA_DFLASH2_ADAPTIVE"] = env["LLAMA_DFLASH2_ADAPTIVE"] ?? "0"
         env["LLAMA_DFLASH2_BYPASS"] = env["LLAMA_DFLASH2_BYPASS"] ?? "0"
         proc.environment = env
@@ -357,6 +341,8 @@ let dftLoraPath = opt("dft-lora")
 let rltBudget = opt("rlt")
 let rltHalo = opt("rlt-halo")
 let useRowCkpt = cliArgs.contains("--row-ckpt")
+let useMmprojAne = cliArgs.contains("--mmproj-ane")
+let modelPath = opt("model")
 let saveCapPath = opt("save-cap")
 let mmprojPath = opt("mmproj") ?? "/Volumes/External NVMe/Models/mmproj-Qwen4-35B-A3B-F16.gguf"
 let coordMode = opt("coords") ?? "999"
@@ -404,6 +390,8 @@ if let dftLoraPath { engineArgs += ["--dft-lora", dftLoraPath] }
 if let rltBudget { engineArgs += ["--rlt", rltBudget] }
 if let rltHalo { engineArgs += ["--rlt-halo", rltHalo] }
 if useRowCkpt { engineArgs.append("--row-ckpt") }
+if useMmprojAne { engineArgs.append("--mmproj-ane") }
+if let modelPath { engineArgs += ["--model", modelPath] }
 let client: EngineClient
 do {
     client = try EngineClient(enginePath: enginePath, extraArgs: engineArgs)

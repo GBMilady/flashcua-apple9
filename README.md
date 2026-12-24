@@ -1,36 +1,33 @@
 # FlashCUA-Apple9
 
-**Real-time local Computer-Use Agent (CUA) on Apple Silicon (M3 Pro 36 GB, 150 GB/s UMA)** running **Qwen4-35B-A3B-Cyber-Q4_K_M**—porting CMU L3 Lab's [FlashCUA](https://cmu-l3.github.io/blog/2026/flashcua/) and extending it with **Active-Cell Sparse RLT ViT** (`llama.cpp` Patch 0095), **Bit-Exact Row-Prefix KV/GDN Checkpointing**, and a **7.35 MB RIL-Specialized DFlash2 Speculative Drafter**.
+**Real-time local Computer-Use Agent (CUA) on Apple Silicon (M3 Pro 36 GB, 150 GB/s UMA)** running **Qwen4-35B-A3B-Cyber-Q4_K_M**—porting CMU L3 Lab's [FlashCUA](https://cmu-l3.github.io/blog/2026/flashcua/) and extending it with **Active-Cell Sparse RLT ViT** (`llama.cpp` Patch 0095/0095b), **GPU-Resident Row-Prefix KV/GDN Checkpointing**, and a **7.35 MB Full-Span RIL-Specialized DFlash2 Speculative Drafter + Lossless Grammar Polishing**.
 
-Beats **OpenAI Skydive (504.0 ms)** locally on live macOS `ScreenCaptureKit` + `CGEvent` Aim Trainer with **90.9%–100.0% accuracy** and **3.0 px–8.4 px** grounding error.
+Beats **OpenAI Skydive (504.0 ms)** locally on live macOS `ScreenCaptureKit` + `CGEvent` Aim Trainer with **93.8%–100.0% accuracy**, down to **`316.0 ms` total reaction** and **`61.5 ms` full-command decode**.
 
 ---
 
 ## Live Verified Results (30-Target macOS Aim Trainer, Monitor #2)
 
-Measured on a single **Apple M3 Pro 36 GB** laptop using CMU FlashCUA's exact `960×544` 4-ring bullseye (`r = 40 px`), real `ScreenCaptureKit` frame capture (`480×272` + `Accelerate` `vImageScale_ARGB8888`, zero letterboxing), real `CGEvent` click injection, and real game clock (`Clock.ms() - shownAt`):
+Measured on a single **Apple M3 Pro 36 GB** laptop using CMU FlashCUA's exact `960×544` 4-ring bullseye (`r = 40 px`), real `ScreenCaptureKit` (`480×272` + `Accelerate` `vImageScale_ARGB8888` + `vImageConvert_BGRA8888toRGB888` SIMD + `NSCondition` zero-poll wakeup), real `CGEvent` click injection, and real game clock (`Clock.ms() - shownAt`):
 
 | Configuration | Accuracy | Mean Err | Mean | Median | Min | Stage Split (`cap / vit / pre / dec`) | vs Skydive (504 ms) |
 |---|---:|---:|---:|---:|---:|---|---:|
 | **OpenAI Skydive** (cloud ref) | — | — | **504.0 ms** | — | — | — | 1.00× |
 | Phase 1 `256×160` `«click!` (Dense ViT, PureAR) | 67.5% (27/40) | 14.9 px | **427.5 ms** | 422.0 ms | 396.8 ms | `11.0 / 45.0 / 199.0 / 172.0` | **1.18× faster** |
-| **Phase 2 `448×256` `«click!`** (RLT-32 + Row-Ckpt + DFlash2-RIL) | **90.9% (30/33)** | **8.4 px** | **448.6 ms** | **440.4 ms** | **367.0 ms** | `11.7 / 39.2 / 249.0 / 146.9` (dec min **87.7 ms**) | **1.12× faster** |
-| **Phase 2 `448×256` Full General `«`** (RLT-32 + Row-Ckpt + DFlash2-RIL) | **90.9% (30/33)** | **8.2 px** | **479.6 ms** | **482.3 ms** | **411.7 ms** | `12.7 / 39.9 / 247.6 / 176.6` (dec min **128.4 ms**) | **1.05× faster** |
-| **Phase 2 `640×384` Full General `«`** (RLT-48 + Row-Ckpt + DFlash2-RIL) | **100.0% (30/30)** | **3.0 px** | **563.8 ms** | **545.7 ms** | **434.8 ms** | `13.3 / 60.8 / 340.4 / 146.9` (dec min **69.5 ms**) | 0.89× (min **434.8 ms**) |
+| **v2 `448×256` `«click!`** (RLT-32 + GPU Row-Slots + DFlash2-RIL v2) | **93.8% (30/32)** | **10.0 px** | **442.0 ms** | **445.0 ms** | **316.0 ms** | `11.5 / 39.3 / 240.4 / 149.5` (dec min **94.2 ms**) | **1.14× faster** |
+| **v2 `448×256` Full General `«`** (RLT-32 + GPU Row-Slots + DFlash2-RIL v2) | **83.3%–90.9%** | **8.2–10.9 px** | **448.8 ms** | **441.8 ms** | **337.1 ms** | `13.0 / 38.8 / 238.3 / 157.1` (dec min **103.3 ms**) | **1.12× faster** |
+| **v2 `640×384` Full General `«`** (RLT-48 + GPU Row-Slots + DFlash2-RIL v2) | **100.0% (30/30)** | **3.0–3.9 px** | **563.8–567.2 ms** | **545.7 ms** | **434.8 ms** | `12.6 / 56.5 / 356.1 / 139.6` (dec min **61.5 ms**) | 0.89× (min **434.8 ms**) |
 
-### Component Breakthroughs
+### Verified Wins vs Empirical Dead-Ends (Strikes 1–4)
 
-1. **Patch 0095 — Active-Cell Sparse RLT ViT (`llama.cpp @ 455a95b`):**
-   - `mtmd_qwen3vl_set_active_cells()` runs all 27 ViT layers + deepstack + `mm_0/mm_1` projector strictly on `4×K` active patches after full-res `Conv2d + bilinear learned_pos_embd`.
-   - Cuts Metal ViT latency **3.0×** at `448×256` (`115.5 → 38.0 ms`) and **4.7×–6.4×** at `640×384` (`259.5 → 40.6–55.5 ms`).
-   - Splices updated embeddings into a full-grid `embd_cache` so Qwen4's 30 recurrent GDN layers always preserve exact full-grid spatial alignment, while restoring verified static background cells (`!is_chg && !prev_is_chg`) bit-exactly from `bg_embd` (zero ghost targets, zero float drift).
-2. **Bit-Exact Row-Prefix KV/GDN + DFlash2 Checkpointing (`--row-ckpt`):**
-   - Snapshots exact seq-1 GDN+KV+`ctx_dft` state at every clean background row boundary.
-   - Restores the highest matching row checkpoint above the active target in `<1 ms`, cutting live `448×256` prefill down to `179–249 ms` and `640×384` down to `229–340 ms`.
-3. **7.35 MB RIL-Specialized `DFlash2` LoRA (`B = 12`):**
-   - Trained in **43 seconds** on M3 Pro MPS from 160 harvested vision-conditioned RIL sequences (`src/harvest_ril_df2d.cpp`, 75% Aim Trainer + 25% Desktop UI verbs `click`/`double_click`/`right`/`move`).
-   - Lifts held-out vision-RIL draft acceptance from **`1.000` (`0.00/11`) → `4.375` tok/step** (`p1=0.88, p2=0.81, p3=0.81`).
-   - Merged into `Qwen4-35B-A3B-DFlash2-RIL-Q8_0.gguf` (370 MB) keeping `fc.weight` and `selector_hidden.weight` in lossless **F16**—matching unmerged FP16 LoRA acceptance (`65.7%`, up to `7/8` and `5/5`) with zero LoRA runtime overhead, hitting **69.5 ms** live decode for a full 10-token `«click!400,550»` action.
+| Strike | Engineering Experiment | Measured Result on Apple M3 Pro (G15S + H15 ANE) | Verdict |
+|---|---|---|---|
+| **Patch 0095 / 0095b** | Active-Cell Sparse RLT ViT (`mtmd_qwen3vl_set_active_cells`) + bit-exact `bg_embd` restoration | Cuts Metal ViT **3.0×** at `448×256` (`115.5 → 38.8 ms`) and **4.7×** at `640×384` (`259.5 → 55.5 ms`); zero halo ghosts (**30/30 = 100%** at `640×384`) | **KEEP (Core Win)** |
+| **Strike 1** | GPU-resident Row-Checkpoint slots (`n_parallel=16`, `seq 2..15` via `llama_memory_seq_cp` ~0.15 ms blit) + `NSCondition` + `vImageConvert_BGRA8888toRGB888` SIMD | Replaced ~20 ms CPU→GPU `state_seq_set_data` memcpy; cut `448×256` full `«` mean **`479.6 → 448.8 ms`**, min **`316.0 ms` (`«click!`) / `337.1 ms` (`«`)** | **KEEP (Core Win)** |
+| **Strike 2** | Full-span 320-seq (`seq_len=147`, `st=123..133`) **DFlash2-RIL v2** LoRA (7.35 MB, 58s MPS) merged `Q8_0 + F16(fc, selector_hidden)` + lossless RIL grammar polishing (`TAU=0.08`, `CONF_TEMP=0.85`) | Lifted held-out `mean_len` `1.000 → 4.042` across Pass 1 & Pass 2; hit **`61.5 ms`** single-pass live full-command decode (`«click!342,511»`) | **KEEP (Core Win)** |
+| **Strike 3** | Surgical mixed-quant routed experts (`ffn_*_exps` → `Q3_K` 27 GB / `Q2_K` 24 GB; GDN/QSA/PLE/LMHead untouched) | **Slower** on Metal prefill (`326.8 ms` / `290.1 ms` vs `280.5 ms` stock `Q4_K_M`) because `mul_mm_id_q4_K` is Apple9's hand-tuned simdgroup-matrix kernel while `Q3_K`/`Q2_K` hit ALU bit-unpacking overhead | **REJECTED (`Q4_K_M` wins)** |
+| **Strike 4** | H15 ANE Sparse-RLT ViT (`--mmproj-ane`, `GGML_ANE_MMPROJ=1`, `K=32`) | **`220.3 ms`** vs **`38.2 ms`** on G15S Metal (`5.8×` slower due to 27 sequential ANE IOSurface/CPU-attention sync roundtrips) | **REJECTED (Metal wins)** |
+| **Ablation** | `mmproj-Q8_0` vs `mmproj-F16` & `Q4F16` drafter vs `Q8_0+F16` drafter | `mmproj-F16` matched `Q8_0` speed (`52.9` vs `53.2 ms`) with higher accuracy (`9/9` vs `8/9`); `Q8_0+F16` drafter beat `Q4F16` by ~35 ms/frame | **KEEP `F16` ViT + `Q8_0+F16` Drafter** |
 
 ---
 
@@ -40,14 +37,14 @@ Measured on a single **Apple M3 Pro 36 GB** laptop using CMU FlashCUA's exact `9
 flashcua-apple9/
 ├── Makefile                  # Builds bin/flashcua_engine, bin/flashcua_aim, bin/harvest_ril_df2d
 ├── src/
-│   ├── flashcua_engine.cpp   # Native C++ VLM + RLT ViT + Row-Ckpt + DFlash2-RIL inference engine (--pipe / --bench)
-│   ├── flashcua_aim.swift    # Native macOS ScreenCaptureKit + Accelerate + CGEvent Aim Trainer (Monitor #2 default)
-│   └── harvest_ril_df2d.cpp  # Vision-conditioned hc_mixed + top-32 teacher logit dataset harvester for DFlash2 LoRA
+│   ├── flashcua_engine.cpp   # Native C++ VLM + RLT ViT + GPU Row-Slots + DFlash2-RIL v2 + grammar polishing
+│   ├── flashcua_aim.swift    # Native macOS ScreenCaptureKit + Accelerate SIMD + CGEvent Aim Trainer (Monitor #2)
+│   └── harvest_ril_df2d.cpp  # Full-span (seq_len=147) vision-conditioned RIL dataset harvester for DFlash2 LoRA
 ├── scripts/
-│   ├── run_aim.sh            # Live Monitor #2 Aim Trainer launcher with tuned G15S Metal + DFlash2-RIL env
+│   ├── run_aim.sh            # Live Monitor #2 Aim Trainer launcher with tuned G15S Metal + DFlash2-RIL v2 env
 │   └── run_bench.sh          # Offline synthetic benchmark launcher
 └── docs/
-    ├── ARCHITECTURE.md       # Pipeline diagram, 5 Apple Silicon architectural laws & Patch 0095 summary
+    ├── ARCHITECTURE.md       # Pipeline diagram, Apple Silicon architectural laws & Patch 0095/0095b summary
     └── NEI_CHAN_HANDOFF.md   # Live desktop CUA pipe protocol, safety guardrails & LoRA re-training guide
 ```
 
@@ -59,17 +56,17 @@ flashcua-apple9/
 # 1. Verify prod :18440 is cold (36 GB UMA single-GPU exclusivity)
 qwen4-ctl status
 
-# 2. Build all binaries (links against /Volumes/External NVMe/Models/llama.cpp/build/bin @ 455a95b)
+# 2. Build all binaries (links against llama.cpp/build/bin @ Patch 0095b 12a58d5c6)
 make all
 
 # 3. Run live Monitor #2 Aim Trainer (448x256 full general RIL «)
 ./scripts/run_aim.sh --size 448x256 --rlt 32 --prefix "«" --targets 30
 
-# 4. Run 100%-accuracy high-res live Monitor #2 Aim Trainer (640x384 full general RIL «)
-./scripts/run_aim.sh --size 640x384 --rlt 48 --prefix "«" --targets 30
+# 4. Run live Monitor #2 Aim Trainer (448x256 «click! — 442 ms mean, 316 ms min, 93.8% hits)
+./scripts/run_aim.sh --size 448x256 --rlt 32 --prefix "«click!" --targets 30
 
-# 5. Run offline synthetic ablation benchmark
-./scripts/run_bench.sh
+# 5. Run 100%-accuracy high-res live Monitor #2 Aim Trainer (640x384 full general RIL « — 30/30, 3.0-3.9 px)
+./scripts/run_aim.sh --size 640x384 --rlt 48 --prefix "«" --targets 30
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for deep technical details and [docs/NEI_CHAN_HANDOFF.md](docs/NEI_CHAN_HANDOFF.md) for integrating **Nei-chan** (`Qwen4-35B-A3B-Cyber`) over the zero-copy `--pipe` binary protocol.

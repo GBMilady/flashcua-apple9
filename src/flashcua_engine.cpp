@@ -113,7 +113,7 @@ static std::string default_home_path(const char * rel) {
 
 struct EngineCfg {
     std::string model_path   = default_home_path("/.local/share/qwen4-engine/models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf");
-    std::string drafter_path = "/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-RIL-Q8_0.gguf";
+    std::string drafter_path = "/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-RIL-v2-Q8_0.gguf";
     std::string dft_lora     = "";
     std::string mmproj_path  = "/Volumes/External NVMe/Models/mmproj-Qwen4-35B-A3B-F16.gguf";
     std::string sys_prompt   = "Real-time desktop agent. Output ONLY one RIL command in « » (e.g. «click!X,Y» with X,Y in 0..999). No thinking.";
@@ -129,6 +129,7 @@ struct EngineCfg {
     bool use_drafter         = true;
     bool ril_spec            = true;
     bool row_ckpt            = false;
+    bool mmproj_ane          = false; // true -> host/H15 ANE MIL vision encoder (offloads G15S Metal GPU!)
     bool pipe_mode           = false;
     bool bench_mode          = false;
     bool quiet               = true;
@@ -182,12 +183,14 @@ public:
     int prev_w = 0, prev_h = 0;
     bool have_embd_cache = false;
 
-    // Row-prefix checkpoints of the static background image (stored as llama_state_seq_get_data blobs
-    // at row boundaries y = 0, 2, 4, ..., ph-2) so unchanged top rows above y_min_changed take <1 ms!
+    // Row-prefix checkpoints of the static background image stored directly in GPU-resident seq slots
+    // (seq 2..15 via llama_memory_seq_cp -> ~0.15 ms GPU blit instead of ~20 ms CPU->GPU state copy!)
+    static constexpr int MAX_GPU_ROW_SLOTS = 14; // seq_id 2..15 (n_parallel = 16)
     struct RowCkpt {
         int row_y = 0;               // number of image rows already in KV/GDN
         int n_img_tok = 0;           // row_y * pw
-        std::vector<uint8_t> state;  // exact GDN + KV state snapshot
+        llama_seq_id gpu_slot = -1;  // resident GPU seq_id in [2..15], or -1 for CPU blob fallback
+        std::vector<uint8_t> state;  // CPU fallback if ph > MAX_GPU_ROW_SLOTS + 1
         std::vector<uint8_t> dft_state;
     };
     std::vector<RowCkpt> row_ckpts;
@@ -199,7 +202,23 @@ public:
     bool have_row_ckpts = false;
     bool row_ckpt_clean = false;
 
+    void clear_gpu_row_slots() {
+        if (ctx) {
+            llama_memory_t mem = llama_get_memory(ctx);
+            for (int s = 2; s < 2 + MAX_GPU_ROW_SLOTS; ++s) {
+                llama_memory_seq_rm(mem, (llama_seq_id) s, -1, -1);
+            }
+        }
+        if (spec && spec_init && spec_init->context()) {
+            llama_memory_t dmem = llama_get_memory(spec_init->context());
+            for (int s = 2; s < 2 + MAX_GPU_ROW_SLOTS; ++s) {
+                llama_memory_seq_rm(dmem, (llama_seq_id) s, -1, -1);
+            }
+        }
+    }
+
     void reset_temporal_caches() {
+        clear_gpu_row_slots();
         prev_rgb.clear();
         prev_w = prev_h = 0;
         have_embd_cache = false;
@@ -256,7 +275,8 @@ public:
             row_hashes[ry] = h64;
         }
 
-        // Incrementally prefill 1 row at a time from seq 0 -> seq 1 and snapshot exact GDN+KV+dft states!
+        // Incrementally prefill 1 row at a time from seq 0 -> seq 1 and snapshot into GPU-resident seq slots 2..15!
+        clear_gpu_row_slots();
         llama_memory_t mem = llama_get_memory(ctx);
         llama_memory_seq_rm(mem, 1, -1, -1);
         llama_memory_seq_cp(mem, 0, 1, -1, -1);
@@ -285,13 +305,23 @@ public:
             RowCkpt ck;
             ck.row_y = ry + step;
             ck.n_img_tok = i1;
-            size_t sz = llama_state_seq_get_size(ctx, 1);
-            ck.state.resize(sz);
-            llama_state_seq_get_data(ctx, ck.state.data(), sz, 1);
-            if (spec && spec_init && spec_init->context()) {
-                size_t dsz = llama_state_seq_get_size(spec_init->context(), 1);
-                ck.dft_state.resize(dsz);
-                llama_state_seq_get_data(spec_init->context(), ck.dft_state.data(), dsz, 1);
+            const int slot_idx = (int) row_ckpts.size();
+            if (slot_idx < MAX_GPU_ROW_SLOTS) {
+                const llama_seq_id slot = (llama_seq_id) (2 + slot_idx);
+                llama_memory_seq_cp(mem, 1, slot, -1, -1);
+                if (spec && spec_init && spec_init->context()) {
+                    llama_memory_seq_cp(llama_get_memory(spec_init->context()), 1, slot, -1, -1);
+                }
+                ck.gpu_slot = slot;
+            } else {
+                size_t sz = llama_state_seq_get_size(ctx, 1);
+                ck.state.resize(sz);
+                llama_state_seq_get_data(ctx, ck.state.data(), sz, 1);
+                if (spec && spec_init && spec_init->context()) {
+                    size_t dsz = llama_state_seq_get_size(spec_init->context(), 1);
+                    ck.dft_state.resize(dsz);
+                    llama_state_seq_get_data(spec_init->context(), ck.dft_state.data(), dsz, 1);
+                }
             }
             row_ckpts.push_back(std::move(ck));
         }
@@ -428,7 +458,7 @@ public:
         params.n_ctx             = cfg.n_ctx;
         params.n_batch           = 2048;
         params.n_ubatch          = 512;
-        params.n_parallel        = 2;        // seq 0 = frozen Chunk 0 prefix, seq 1 = live frame!
+        params.n_parallel        = cfg.row_ckpt ? (2 + MAX_GPU_ROW_SLOTS) : 2; // seq 0=prefix, 1=live, 2..15=GPU row-ckpt slots!
         params.kv_unified        = true;
         params.fit_params        = false;
         params.cache_type_k      = GGML_TYPE_Q4_0;
@@ -478,9 +508,9 @@ public:
             }
         }
 
-        // Load mmproj directly onto G15S Metal GPU (use_gpu=true, flash_attn=ENABLED)!
+        // Load mmproj onto G15S Metal GPU (default) OR host+H15 ANE MIL (--mmproj-ane)!
         mtmd_context_params mparams = mtmd_context_params_default();
-        mparams.use_gpu         = true;
+        mparams.use_gpu         = !cfg.mmproj_ane;
         mparams.print_timings   = false;
         mparams.n_threads       = cfg.n_threads;
         mparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -600,15 +630,9 @@ public:
     FrameResult infer_rgb(int w, int h, const uint8_t * rgb) {
         FrameResult res;
         const double t_all0 = now_ms();
-
-        // 1. Instant seq_cp(0 -> 1): restore frozen Chunk 0 GDN + KV state in <0.2 ms!
-        const double t_cp0 = now_ms();
         llama_memory_t mem = llama_get_memory(ctx);
-        llama_memory_seq_rm(mem, 1, -1, -1);
-        llama_memory_seq_cp(mem, 0, 1, -1, -1);
-        res.cp_ms = now_ms() - t_cp0;
 
-        // 2. Zero-copy raw RGB -> Patch-Delta Sparse ViT + Dense Embedding Splice (preserves 100% GDN alignment!)
+        // 1. Zero-copy raw RGB -> Patch-Delta Sparse ViT + Dense Embedding Splice (preserves 100% GDN alignment!)
         const double t_vit0 = now_ms();
         std::vector<int32_t> changed_only;
         std::vector<uint8_t> raw_diff_prev;
@@ -754,9 +778,11 @@ public:
         };
 
         // 3. FUSED SINGLE-DISPATCH MIXED MULTIMODAL PREFILL:
-        //    Pack [Image embds (from start_img_tok..n_img_tok-1, 2D M-RoPE)] + [Suffix text tokens (1D M-RoPE)]!
+        //    Restore GPU-resident Row-Checkpoint slot (0.15 ms blit) OR frozen Chunk 0 prefix (seq 0 -> seq 1),
+        //    then pack [Image embds (start_img_tok..n_img_tok-1, 2D M-RoPE)] + [Suffix text tokens (1D M-RoPE)]!
         const double t_pre0 = now_ms();
         int ckpt_used_rows = 0;
+        const RowCkpt * best_ck = nullptr;
         if (cfg.row_ckpt && have_row_ckpts && (int) row_hashes.size() == ph) {
             int first_dirty = ph;
             for (int ry = 0; ry < ph; ++ry) {
@@ -765,22 +791,33 @@ public:
                     break;
                 }
             }
-            // Pick highest checkpoint with row_y <= first_dirty
-            const RowCkpt * best_ck = nullptr;
             for (const auto & ck : row_ckpts) {
                 if (ck.row_y <= first_dirty && ck.row_y > 0) best_ck = &ck;
             }
-            if (best_ck) {
-                llama_memory_seq_rm(mem, 1, -1, -1);
+        }
+        const double t_cp0 = now_ms();
+        llama_memory_seq_rm(mem, 1, -1, -1);
+        if (best_ck) {
+            if (best_ck->gpu_slot >= 2) {
+                llama_memory_seq_cp(mem, best_ck->gpu_slot, 1, -1, -1);
+                if (spec && spec_init && spec_init->context()) {
+                    llama_memory_t dmem = llama_get_memory(spec_init->context());
+                    llama_memory_seq_rm(dmem, 1, -1, -1);
+                    llama_memory_seq_cp(dmem, best_ck->gpu_slot, 1, -1, -1);
+                }
+            } else {
                 llama_state_seq_set_data(ctx, best_ck->state.data(), best_ck->state.size(), 1);
                 if (spec && spec_init && spec_init->context() && !best_ck->dft_state.empty()) {
                     llama_memory_seq_rm(llama_get_memory(spec_init->context()), 1, -1, -1);
                     llama_state_seq_set_data(spec_init->context(), best_ck->dft_state.data(), best_ck->dft_state.size(), 1);
                 }
-                start_img_tok = best_ck->n_img_tok;
-                ckpt_used_rows = best_ck->row_y;
             }
+            start_img_tok = best_ck->n_img_tok;
+            ckpt_used_rows = best_ck->row_y;
+        } else {
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
         }
+        res.cp_ms = now_ms() - t_cp0;
 
         common_batch fused(ctx);
         for (int32_t i = start_img_tok; i < n_img_tok; ++i) {
@@ -921,6 +958,41 @@ public:
                 dp.temp     = 0.0f;
 
                 common_speculative_draft(spec);
+
+                // Lossless RIL Grammar-Constrained Draft Polishing:
+                // Enforce deterministic RIL delimiters ('!' after verb, ',' after 3 X-digits, trim past '»')
+                // on the speculative draft BEFORE target verification (100% lossless greedy verification!).
+                if (cfg.ril_spec) {
+                    if (tok_bang != LLAMA_TOKEN_NULL && is_ril_verb(tok) && gen_text.find('!') == std::string::npos) {
+                        if (draft_out.empty()) draft_out.push_back(tok_bang);
+                        else draft_out[0] = tok_bang;
+                    } else if (tok_comma != LLAMA_TOKEN_NULL) {
+                        int xd = 0, yd = 0; bool sc = false, is2 = false;
+                        parse_coord_state(gen_text, xd, sc, yd, is2);
+                        if (is2 && !sc && xd == cfg.max_x_digits) {
+                            if (draft_out.empty()) draft_out.push_back(tok_comma);
+                            else draft_out[0] = tok_comma;
+                        }
+                    }
+                    // Trim any wasted draft tokens after '»' or completed 3-digit Y coordinate
+                    std::string sim = gen_text;
+                    for (size_t j = 0; j < draft_out.size(); ++j) {
+                        if (draft_out[j] == tok_im_end || draft_out[j] == tok_close_guil) {
+                            draft_out.resize(j + 1);
+                            break;
+                        }
+                        sim += common_token_to_piece(vocab, draft_out[j], false);
+                        int xd = 0, yd = 0; bool sc = false, is2 = false;
+                        parse_coord_state(sim, xd, sc, yd, is2);
+                        if (is2 && !sc && xd == cfg.max_x_digits && j + 1 < draft_out.size() && tok_comma != LLAMA_TOKEN_NULL) {
+                            draft_out[j + 1] = tok_comma;
+                        }
+                        if (is2 && sc && xd >= 1 && yd == 3) {
+                            draft_out.resize(j + 1);
+                            break;
+                        }
+                    }
+                }
 
                 // Verify [tok, draft_out[0..K-1]] in ONE single target forward pass!
                 const int32_t n_draft = (int32_t) draft_out.size();
@@ -1066,6 +1138,7 @@ int main(int argc, char ** argv) {
         else if (a == "--rlt-thr" && i + 1 < argc) cfg.rlt_thresh   = std::atoi(argv[++i]);
         else if (a == "--rlt-halo"&& i + 1 < argc) cfg.rlt_halo     = std::atoi(argv[++i]);
         else if (a == "--row-ckpt")                cfg.row_ckpt     = true;
+        else if (a == "--mmproj-ane")              cfg.mmproj_ane   = true;
         else if (a == "--no-draft")                cfg.use_drafter  = false;
         else if (a == "--no-ril-spec")             cfg.ril_spec     = false;
         else if (a == "--pipe")                    cfg.pipe_mode    = true;

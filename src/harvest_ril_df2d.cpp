@@ -219,8 +219,8 @@ int main(int argc, char ** argv) {
 
     const int n_img_tok = (img_w / 32) * (img_h / 32); // 112
     const int n_suf     = (int) suf_toks.size();        // 11
-    const int n_ril_max = 17;                           // enough for click!XXX,YYY» + <|im_end|> or type!"..."»
-    const int seq_len   = n_img_tok + n_suf + n_ril_max; // 112 + 11 + 17 = 140!
+    const int n_ril_max = 24;                           // full Pass-1 + Pass-2 span (st=123..133 covers click!X1X2X3,Y1Y2Y3»!)
+    const int seq_len   = n_img_tok + n_suf + n_ril_max; // 112 + 11 + 24 = 147!
     const llama_token tok_im_end = common_tokenize(vocab, "<|im_end|>", false, true)[0];
     const llama_token tok_img_pad = 151655; // Qwen vision pad stand-in for DF2D token array
 
