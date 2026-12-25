@@ -101,17 +101,20 @@ func cgWindows(for pid: pid_t) -> [(id: CGWindowID, rect: CGRect, title: String)
 
 func axWindows(for pid: pid_t) -> [AXUIElement] {
     let appEl = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(appEl, 0.25)
     return (axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement]) ?? []
 }
 
 func matchAxWindow(for pid: pid_t, windowID: CGWindowID?) -> AXUIElement? {
     let wins = axWindows(for: pid)
     guard !wins.isEmpty else { return nil }
-    guard let wid = windowID,
-          let cg = cgWindows(for: pid).first(where: { $0.id == wid }) else {
+    guard let wid = windowID else {
         return wins.first
     }
-    var best: AXUIElement? = wins.first
+    guard let cg = cgWindows(for: pid).first(where: { $0.id == wid }) else {
+        return nil // Fail loudly when an explicit --window-id is not found!
+    }
+    var best: AXUIElement? = nil
     var bestDist = Double.greatestFiniteMagnitude
     for w in wins {
         if let p = axPoint(w, kAXPositionAttribute), let s = axSize(w, kAXSizeAttribute) {
@@ -122,10 +125,10 @@ func matchAxWindow(for pid: pid_t, windowID: CGWindowID?) -> AXUIElement? {
     return best
 }
 
-func matchingCGWindowID(for pid: pid_t, near pt: CGPoint?, exclude: Set<CGWindowID> = []) -> (id: CGWindowID, rect: CGRect)? {
+func matchingCGWindowID(for pid: pid_t, near pt: CGPoint?, exclude: Set<CGWindowID> = [], allowExisting: Bool = true) -> (id: CGWindowID, rect: CGRect)? {
     let all = cgWindows(for: pid)
     let fresh = all.filter { !exclude.contains($0.id) }
-    let pool = fresh.isEmpty ? all : fresh
+    let pool = !fresh.isEmpty ? fresh : (allowExisting ? all : [])
     guard !pool.isEmpty else { return nil }
     guard let pt else { return (pool[0].id, pool[0].rect) }
     let best = pool.min { a, b in
@@ -134,7 +137,53 @@ func matchingCGWindowID(for pid: pid_t, near pt: CGPoint?, exclude: Set<CGWindow
     return (best.id, best.rect)
 }
 
-func dumpAXTree(_ el: AXUIElement, depth: Int, maxDepth: Int, lines: inout [String]) {
+func checkBoldInAXTree(_ el: AXUIElement, depth: Int, maxDepth: Int) -> (foundTextArea: Bool, hasBold: Bool, boldChars: Int, totalChars: Int, sample: String) {
+    if depth > maxDepth { return (false, false, 0, 0, "") }
+    let role = axString(el, kAXRoleAttribute) ?? ""
+    if role == "AXTextArea" {
+        let fullText = axString(el, kAXValueAttribute) ?? ""
+        let len = (fullText as NSString).length
+        var boldChars = 0
+        if len > 0 {
+            var rng = CFRange(location: 0, length: len)
+            if let rangeVal = AXValueCreate(.cfRange, &rng) {
+                var attrObj: AnyObject?
+                let err = AXUIElementCopyParameterizedAttributeValue(
+                    el,
+                    kAXAttributedStringForRangeParameterizedAttribute as CFString,
+                    rangeVal,
+                    &attrObj
+                )
+                if err == .success, let astr = attrObj as? NSAttributedString {
+                    astr.enumerateAttributes(in: NSRange(location: 0, length: astr.length), options: []) { attrs, subRange, _ in
+                        var isBold = false
+                        if let font = attrs[.font] as? NSFont {
+                            let traits = NSFontManager.shared.traits(of: font)
+                            if traits.contains(.boldFontMask) || font.fontName.lowercased().contains("bold") {
+                                isBold = true
+                            }
+                        } else if let axFont = attrs[NSAttributedString.Key("AXFont")] as? [String: Any] {
+                            let fname = ((axFont["AXFontName"] as? String) ?? "") + " " + ((axFont["AXVisibleName"] as? String) ?? "")
+                            if fname.lowercased().contains("bold") { isBold = true }
+                        }
+                        if isBold { boldChars += subRange.length }
+                    }
+                }
+            }
+        }
+        let cleanSample = fullText.replacingOccurrences(of: "\n", with: "\\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (true, boldChars > 0, boldChars, len, String(cleanSample.prefix(160)))
+    }
+    if let children = axAttr(el, kAXChildrenAttribute) as? [AXUIElement] {
+        for c in children {
+            let r = checkBoldInAXTree(c, depth: depth + 1, maxDepth: maxDepth)
+            if r.foundTextArea { return r }
+        }
+    }
+    return (false, false, 0, 0, "")
+}
+
+func dumpAXTree(_ el: AXUIElement, depth: Int, maxDepth: Int, tailMode: Bool, lines: inout [String]) {
     if depth > maxDepth || lines.count >= 250 { return }
     let role = axString(el, kAXRoleAttribute) ?? ""
     let title = axString(el, kAXTitleAttribute) ?? ""
@@ -153,7 +202,12 @@ func dumpAXTree(_ el: AXUIElement, depth: Int, maxDepth: Int, lines: inout [Stri
     let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
     let cleanDesc = desc.trimmingCharacters(in: .whitespacesAndNewlines)
     if interestingRoles.contains(role) && (!cleanVal.isEmpty || !cleanTitle.isEmpty || !cleanDesc.isEmpty) {
-        let preview = cleanVal.count > 240 ? String(cleanVal.prefix(240)) + "..." : cleanVal
+        let preview: String
+        if cleanVal.count > 260 {
+            preview = tailMode ? ("..." + String(cleanVal.suffix(260))) : (String(cleanVal.prefix(260)) + "...")
+        } else {
+            preview = cleanVal
+        }
         var parts = ["[\(role)]"]
         if !cleanTitle.isEmpty { parts.append("title=\"\(cleanTitle)\"") }
         if !cleanDesc.isEmpty && cleanDesc != cleanTitle { parts.append("desc=\"\(cleanDesc)\"") }
@@ -162,17 +216,18 @@ func dumpAXTree(_ el: AXUIElement, depth: Int, maxDepth: Int, lines: inout [Stri
     }
     if let children = axAttr(el, kAXChildrenAttribute) as? [AXUIElement] {
         for c in children {
-            dumpAXTree(c, depth: depth + 1, maxDepth: maxDepth, lines: &lines)
+            dumpAXTree(c, depth: depth + 1, maxDepth: maxDepth, tailMode: tailMode, lines: &lines)
         }
     }
 }
 
-func pressCloseOrDismiss(_ win: AXUIElement) {
+func pressCloseOrDismiss(_ win: AXUIElement, discardUnsaved: Bool) {
     if let btn = axAttr(win, kAXCloseButtonAttribute) {
         AXUIElementPerformAction(btn as! AXUIElement, kAXPressAction as CFString)
     }
+    guard discardUnsaved else { return }
     usleep(200_000)
-    // If an unsaved-document sheet appears ("Delete" / "Don't Save"), dismiss it via AX cleanly
+    // Only dismiss unsaved-document sheets ("Delete" / "Don't Save") when --discard-unsaved is explicitly requested!
     if let sheets = axAttr(win, "AXSheets") as? [AXUIElement], let sh = sheets.first {
         func findButton(_ el: AXUIElement, depth: Int) -> AXUIElement? {
             if depth > 6 { return nil }
@@ -207,8 +262,12 @@ switch cmd {
 case "monitor2":
     // Convert AppKit NSScreen to global CG top-left coordinates!
     let screens = NSScreen.screens
-    let primaryH = screens[0].frame.height
-    let target = screens.count > 1 ? screens[1] : screens[0]
+    guard let primary = screens.first else {
+        fputs("[flashcua_ax] ERROR: no active displays\n", stderr)
+        exit(1)
+    }
+    let primaryH = primary.frame.height
+    let target = screens.count > 1 ? screens[1] : primary
     let cgX = target.frame.minX
     let cgY = primaryH - target.frame.maxY
     print("\(Int(cgX)) \(Int(cgY)) \(Int(target.frame.width)) \(Int(target.frame.height))")
@@ -234,7 +293,16 @@ case "open":
     var openErr: Error?
 
     if let argStr = opt("arg") {
-        let targetURL: URL = argStr.contains("://") ? URL(string: argStr)! : URL(fileURLWithPath: argStr)
+        let targetURL: URL
+        if argStr.contains("://") {
+            guard let parsed = URL(string: argStr) else {
+                fputs("[flashcua_ax] ERROR: invalid URL argument: \(argStr)\n", stderr)
+                exit(1)
+            }
+            targetURL = parsed
+        } else {
+            targetURL = URL(fileURLWithPath: argStr)
+        }
         NSWorkspace.shared.open([targetURL], withApplicationAt: url, configuration: cfg) { app, err in
             launchedApp = app; openErr = err; sem.signal()
         }
@@ -267,13 +335,15 @@ case "open":
         }
     }
 
-    // Wait for window to appear
+    // Wait for window to appear; refuse to silently hijack a pre-existing user window unless --reuse-existing
+    // is passed (or app is single-window like Calculator / had 0 prior windows).
+    let allowExisting = hasFlag("reuse-existing") || beforeWids.isEmpty || appName.lowercased() == "calculator"
     let waitMs = Int(opt("wait-ms") ?? "2500") ?? 2500
     var targetAx: AXUIElement?
     let t0 = Date()
     while Date().timeIntervalSince(t0) * 1000.0 < Double(waitMs) {
         let ws = axWindows(for: pid)
-        if !ws.isEmpty && (beforeAxCount == 0 || ws.count > beforeAxCount || Date().timeIntervalSince(t0) > 0.6) {
+        if !ws.isEmpty && (beforeAxCount == 0 || ws.count > beforeAxCount || (allowExisting && Date().timeIntervalSince(t0) > 0.6)) {
             targetAx = ws.first
             break
         }
@@ -302,10 +372,10 @@ case "open":
     }
 
     let nearPt = (xOpt != nil && yOpt != nil) ? CGPoint(x: xOpt!, y: yOpt!) : nil
-    if let matched = matchingCGWindowID(for: pid, near: nearPt, exclude: beforeWids) {
+    if let matched = matchingCGWindowID(for: pid, near: nearPt, exclude: beforeWids, allowExisting: allowExisting) {
         print("id=\(matched.id) pid=\(pid) frame=(\(Int(matched.rect.minX)),\(Int(matched.rect.minY)) \(Int(matched.rect.width))x\(Int(matched.rect.height)))")
     } else {
-        fputs("[flashcua_ax] WARN: No matching CGWindowID found for pid=\(pid)\n", stderr)
+        fputs("[flashcua_ax] ERROR: No fresh CGWindowID found for \(appName) (pid=\(pid)); pass --reuse-existing to target an existing window\n", stderr)
         exit(1)
     }
 
@@ -334,21 +404,27 @@ case "move":
 
 case "read":
     guard args.count >= 2, let app = runningApp(named: args[1]) else {
-        fputs("Usage: flashcua_ax read <AppName> [--window-id N] [--max-depth N]\n", stderr)
+        fputs("Usage: flashcua_ax read <AppName> [--window-id N] [--max-depth N] [--tail] [--check-bold]\n", stderr)
         exit(1)
     }
     let pid = app.processIdentifier
     let wid = opt("window-id").flatMap { UInt32($0) }
     let maxDepth = Int(opt("max-depth") ?? "10") ?? 10
+    let tailMode = hasFlag("tail")
     guard let win = matchAxWindow(for: pid, windowID: wid) else {
-        fputs("[flashcua_ax] No AX window for \(args[1])\n", stderr)
+        fputs("[flashcua_ax] No matching AX window for \(args[1])\n", stderr)
         exit(1)
+    }
+    if hasFlag("check-bold") {
+        let r = checkBoldInAXTree(win, depth: 0, maxDepth: maxDepth)
+        print("[AXBold] found=\(r.foundTextArea) bold=\(r.hasBold) bold_chars=\(r.boldChars) total_chars=\(r.totalChars) text=\"\(r.sample)\"")
+        exit(0)
     }
     if let doc = axString(win, kAXDocumentAttribute), !doc.isEmpty {
         print("[AXDocument] \(doc)")
     }
     var lines: [String] = []
-    dumpAXTree(win, depth: 0, maxDepth: maxDepth, lines: &lines)
+    dumpAXTree(win, depth: 0, maxDepth: maxDepth, tailMode: tailMode, lines: &lines)
     for l in lines { print(l) }
 
 case "close":
@@ -359,7 +435,7 @@ case "close":
     }
     let wid = opt("window-id").flatMap { UInt32($0) }
     if let win = matchAxWindow(for: app.processIdentifier, windowID: wid) {
-        pressCloseOrDismiss(win)
+        pressCloseOrDismiss(win, discardUnsaved: hasFlag("discard-unsaved"))
     }
 
 default:

@@ -164,11 +164,17 @@ public:
     llama_adapter_lora * dft_lora_adapter = nullptr;
     mtmd_context * mctx = nullptr;
 
-    // Pre-tokenized suffix tokens (after image): <|vision_end|> + post_img_note + <|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n + asst_prefix
+    // Pre-tokenized suffix tokens (after image): <|vision_end|> + post_img_note + tail (reflex OR think!)
     llama_tokens prefix_tokens;
     llama_tokens suffix_tokens;
-    llama_tokens base_suffix_head; // <|vision_end|>
-    llama_tokens base_suffix_tail; // <|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n + asst_prefix
+    llama_tokens base_suffix_head;       // <|vision_end|>
+    llama_tokens base_suffix_tail;       // active tail (reflex or think)
+    llama_tokens base_suffix_tail_fast;  // <|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n + asst_prefix
+    llama_tokens base_suffix_tail_think; // <|im_end|>\n<|im_start|>assistant\n<think>\n
+    int          base_think_budget   = 0;
+    int          active_think_budget = 0;
+    uint64_t     dft_wipe_count      = 0;
+    std::string  last_post_note;
     llama_pos    prefix_n_pos = 0;
     int32_t      n_vocab = 0;
     int32_t      n_embd_inp = 0;
@@ -269,7 +275,13 @@ public:
     void build_row_checkpoints(int w, int h, const float * clean_embd, const std::vector<mtmd_decoder_pos> & rel_pos) {
         const int pw = w / 32;
         const int ph = h / 32;
-        if (pw <= 0 || ph <= 1) return;
+        if (w % 32 != 0 || h % 32 != 0 || pw <= 0 || ph <= 1 || (int) rel_pos.size() != pw * ph) {
+            clear_gpu_row_slots();
+            row_ckpts.clear();
+            row_hashes.clear();
+            have_row_ckpts = false;
+            return;
+        }
 
         row_ckpts.clear();
         row_hashes.resize(ph);
@@ -277,7 +289,7 @@ public:
             uint64_t h64 = 1469598103934665603ULL;
             const uint32_t * p = (const uint32_t *) (clean_embd + (size_t) ry * pw * n_embd_inp);
             const size_t cnt = (size_t) pw * n_embd_inp;
-            for (size_t i = 0; i < cnt; i += 8) {
+            for (size_t i = 0; i < cnt; ++i) {
                 h64 ^= (uint64_t) p[i];
                 h64 *= 1099511628211ULL;
             }
@@ -553,6 +565,8 @@ public:
         }
 
         // Pre-warm Chunk 0 (seq 0) + Suffix tokens
+        base_think_budget = cfg.think_budget;
+        active_think_budget = cfg.think_budget;
         return set_task_and_prefix(cfg.user_prefix, cfg.asst_prefix);
     }
 
@@ -627,9 +641,14 @@ public:
 
         // Split suffix_tokens into [<|vision_end|>] + [rest] so set_post_img_note() can inject
         // per-step rolling action history AFTER the image in <0.05 ms with ZERO Chunk-0 re-prefill
-        // and ZERO GPU row-checkpoint invalidation!
+        // and ZERO GPU row-checkpoint invalidation — AND pre-tokenize both Reflex & Micro-CoT tails
+        // so --pipe can shift gears per frame via (flags >> 16) & 0xFF with 0 ms overhead!
         base_suffix_head.assign(suffix_tokens.begin(), suffix_tokens.begin() + 1);
-        base_suffix_tail.assign(suffix_tokens.begin() + 1, suffix_tokens.end());
+        base_suffix_tail_fast  = common_tokenize(vocab, "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" + cfg.asst_prefix, false, true);
+        base_suffix_tail_think = common_tokenize(vocab, "<|im_end|>\n<|im_start|>assistant\n<think>\n", false, true);
+        active_think_budget = base_think_budget;
+        base_suffix_tail = (active_think_budget > 0) ? base_suffix_tail_think : base_suffix_tail_fast;
+        last_post_note.clear();
 
         // Invalidate row_ckpts whenever Chunk 0 (seq 0) changes so GPU slots 2..15 never replay stale task/history!
         // Keep embd_cache/bg_embd intact (pixel embeddings are task-independent so Patch-Delta Sparse-RLT stays hot!).
@@ -657,7 +676,10 @@ public:
         return true;
     }
 
-    void set_post_img_note(const std::string & note) {
+    void set_post_img_note(const std::string & note, int frame_think_budget = -1) {
+        active_think_budget = (frame_think_budget >= 0) ? frame_think_budget : base_think_budget;
+        base_suffix_tail = (active_think_budget > 0) ? base_suffix_tail_think : base_suffix_tail_fast;
+        last_post_note = note;
         suffix_tokens = base_suffix_head;
         if (!note.empty()) {
             auto ntoks = common_tokenize(vocab, note, false, false);
@@ -677,7 +699,7 @@ public:
         std::vector<uint8_t> raw_diff_prev;
         std::vector<uint8_t> bg_restore;
         std::vector<int32_t> rlt_cells;
-        if (cfg.rlt_budget > 0) {
+        if (cfg.rlt_budget > 0 && w >= 64 && h >= 64 && (w % 32 == 0) && (h % 32 == 0)) {
             rlt_cells = select_rlt_cells(w, h, rgb, cfg.rlt_budget, cfg.rlt_thresh,
                                          changed_only, raw_diff_prev, bg_restore);
         }
@@ -731,7 +753,8 @@ public:
         bool bg_just_completed = false;
         const int pw = w / 32;
         const int ph = h / 32;
-        if (cfg.rlt_budget > 0) {
+        const bool grid_aligned = (w >= 64 && h >= 64 && (w % 32 == 0) && (h % 32 == 0) && pw * ph == n_full_tok);
+        if (cfg.rlt_budget > 0 && grid_aligned) {
             if (!rlt_cells.empty() && have_embd_cache && (int32_t) embd_cache.size() == n_full_tok * n_embd_inp) {
                 // 1. Restore verified clean background cells bit-exactly (0 float drift, 0 ghost halos!)
                 if ((int32_t) bg_restore.size() == n_full_tok && bg_embd.size() == embd_cache.size()) {
@@ -809,7 +832,7 @@ public:
             uint64_t h64 = 1469598103934665603ULL;
             const uint32_t * p = (const uint32_t *) (base + (size_t) row_y * pw * n_embd_inp);
             const size_t cnt = (size_t) pw * n_embd_inp;
-            for (size_t i = 0; i < cnt; i += 8) {
+            for (size_t i = 0; i < cnt; ++i) {
                 h64 ^= (uint64_t) p[i];
                 h64 *= 1099511628211ULL;
             }
@@ -820,9 +843,18 @@ public:
         //    Restore GPU-resident Row-Checkpoint slot (0.15 ms blit) OR frozen Chunk 0 prefix (seq 0 -> seq 1),
         //    then pack [Image embds (start_img_tok..n_img_tok-1, 2D M-RoPE)] + [Suffix text tokens (1D M-RoPE)]!
         const double t_pre0 = now_ms();
+        const int eff_max_tok = cfg.max_tokens + active_think_budget;
+        const llama_pos pos_after_img = prefix_n_pos + img_n_pos;
+        if (pos_after_img + (llama_pos) suffix_tokens.size() + eff_max_tok + 16 > cfg.n_ctx) {
+            std::fprintf(stderr, "[flashcua] ERROR: context overflow (need %d > n_ctx=%d)\n",
+                         (int)(pos_after_img + (llama_pos) suffix_tokens.size() + eff_max_tok + 16), cfg.n_ctx);
+            mtmd_input_chunks_free(chunks);
+            mtmd_bitmap_free(bm);
+            return res;
+        }
         int ckpt_used_rows = 0;
         const RowCkpt * best_ck = nullptr;
-        if (cfg.row_ckpt && have_row_ckpts && (int) row_hashes.size() == ph) {
+        if (cfg.row_ckpt && grid_aligned && have_row_ckpts && (int) row_hashes.size() == ph) {
             int first_dirty = ph;
             for (int ry = 0; ry < ph; ++ry) {
                 if (row_hash(embd, ry) != row_hashes[ry]) {
@@ -874,7 +906,6 @@ public:
             fused.add_embd(e, p, /*seq_id=*/ 1, false);
         }
 
-        const llama_pos pos_after_img = prefix_n_pos + img_n_pos;
         for (size_t i = 0; i < suffix_tokens.size(); ++i) {
             const bool is_last = (i + 1 == suffix_tokens.size());
             const llama_pos sp = pos_after_img + (llama_pos) i;
@@ -886,11 +917,23 @@ public:
 
         const int32_t n_fused = fused.size();
         const int32_t n_batch_lim = (int32_t) llama_n_batch(ctx);
+        const bool have_dft = (spec && spec_init && spec_init->context());
+        if (have_dft && ckpt_used_rows == 0) {
+            llama_memory_seq_rm(llama_get_memory(spec_init->context()), 1, -1, -1);
+        }
         int32_t rc = 0;
         for (int32_t off = 0; off < n_fused; off += n_batch_lim) {
             int32_t n_cur = std::min(n_batch_lim, n_fused - off);
             rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, fused.get_sub_batch(off, n_cur));
             if (rc != 0) break;
+            // Feed target GPU features into DFlash2 per sub-batch (never exceeds n_batch device buffer rows!)
+            if (have_dft) {
+                common_batch dft_view(ctx);
+                for (int32_t i = 0; i < n_cur; ++i) {
+                    dft_view.add(0, (llama_pos) (start_img_tok + off + i), /*seq_id=*/ 1, false);
+                }
+                common_speculative_process(spec, dft_view);
+            }
         }
         mtmd_input_chunks_free(chunks);
         mtmd_bitmap_free(bm);
@@ -900,20 +943,9 @@ public:
             return res;
         }
 
-        // Feed target features into DFlash2 drafter with strictly consecutive 1D positions [start_img_tok .. n_img_tok+n_suf-1].
-        // CRITICAL: common_speculative_process rejects mixed (has_token && has_embd) batches, while use_dev_features=true
-        // only reads row indices & pos[0] from the target's GPU device buffer — so pass a pure-token view BEFORE begin()!
         llama_tokens dummy_prompt = suffix_tokens;
         llama_pos dft_pos = (llama_pos) (n_img_tok + (int32_t) suffix_tokens.size());
-        if (spec && spec_init && spec_init->context()) {
-            if (ckpt_used_rows == 0) {
-                llama_memory_seq_rm(llama_get_memory(spec_init->context()), 1, -1, -1);
-            }
-            common_batch dft_view(ctx);
-            for (int32_t i = 0; i < n_fused; ++i) {
-                dft_view.add(0, (llama_pos) (start_img_tok + i), /*seq_id=*/ 1, false);
-            }
-            common_speculative_process(spec, dft_view);
+        if (have_dft) {
             common_speculative_begin(spec, /*seq_id=*/ 1, dummy_prompt);
         }
 
@@ -925,9 +957,17 @@ public:
 
         // 4. Ultra-fast RIL Decode Loop (DFlash2 speculative or Pure AR) with instant '»' stop!
         const double t_dec0 = now_ms();
-        std::string gen_text = (cfg.think_budget > 0) ? "" : cfg.asst_prefix;
-        const int eff_max_tok = cfg.max_tokens + cfg.think_budget;
+        std::string gen_text = (active_think_budget > 0) ? "" : cfg.asst_prefix;
         llama_pos n_past = pos_after_img + (llama_pos) suffix_tokens.size();
+
+        // Strictly isolate post-</think> output so quoted RIL commands inside <think> NEVER trigger
+        // premature stop, grammar-polishing hijack, or stale action execution!
+        auto post_think_view = [&](const std::string & s) -> std::string {
+            if (active_think_budget <= 0) return s;
+            size_t end_th = s.find("</think>");
+            if (end_th == std::string::npos) return "";
+            return s.substr(end_th + 8);
+        };
 
         auto is_ril_verb = [&](llama_token t) -> bool {
             return std::find(verb_tokens.begin(), verb_tokens.end(), t) != verb_tokens.end();
@@ -970,15 +1010,13 @@ public:
             if (t == tok_im_end || llama_vocab_is_eog(vocab, t)) return true;
             std::string piece = common_token_to_piece(vocab, t, false);
             gen_text += piece;
-            if (t == tok_close_guil || piece.find("»") != std::string::npos || gen_text.find("»") != std::string::npos) {
-                // Only stop on '»' once outside <think>...</think> (or when think_budget == 0)
-                if (cfg.think_budget == 0 || gen_text.find("</think>") != std::string::npos) {
-                    return true;
-                }
+            const std::string ptv = post_think_view(gen_text);
+            if (!ptv.empty() && ptv.find("»") != std::string::npos) {
+                return true;
             }
-            if (cfg.ril_spec && cfg.early_stop_2coord && cfg.think_budget == 0) {
+            if (cfg.ril_spec && cfg.early_stop_2coord && active_think_budget == 0) {
                 int xd = 0, yd = 0; bool sc = false, is2 = false;
-                parse_coord_state(gen_text, xd, sc, yd, is2);
+                parse_coord_state(ptv, xd, sc, yd, is2);
                 if (is2 && sc && xd >= 1 && yd == 3) {
                     gen_text += "»";
                     return true;
@@ -993,11 +1031,12 @@ public:
         llama_tokens draft_out;
         llama_tokens running_prompt = suffix_tokens;
         running_prompt.push_back(tok);
+        const int32_t max_rs = std::max<int32_t>(0, (int32_t) llama_n_rs_seq(ctx));
 
         while (!done) {
-            // Exact budget-forcing for --think <N>: if thinking reaches think_budget without closing </think>,
+            // Exact budget-forcing for --think <N>: if thinking reaches active_think_budget without closing </think>,
             // inject "</think>\n\n«" cleanly into target & drafter KV so a valid RIL command is ALWAYS emitted!
-            if (cfg.think_budget > 0 && !forced_close_think && res.n_gen >= cfg.think_budget &&
+            if (active_think_budget > 0 && !forced_close_think && res.n_gen >= active_think_budget &&
                 gen_text.find("</think>") == std::string::npos && !close_think_tokens.empty()) {
                 forced_close_think = true;
                 dec_batch.clear();
@@ -1008,12 +1047,13 @@ public:
                 }
                 if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, dec_batch.get()) != 0) break;
                 const int32_t n_inj = dec_batch.size();
-                if (spec && spec_init && spec_init->context()) {
+                if (have_dft) {
                     for (int32_t j = 0; j < n_inj; ++j) dec_batch.tokens[j].pos[0] = dft_pos + j;
                     common_speculative_process(spec, dec_batch);
                     dft_pos += n_inj;
                 }
                 n_past += n_inj;
+                res.n_gen += (int) close_think_tokens.size();
                 gen_text += "</think>\n\n«";
                 for (auto ct : close_think_tokens) running_prompt.push_back(ct);
                 tok = argmax_logits(llama_get_logits_ith(ctx, n_inj - 1), n_vocab);
@@ -1021,10 +1061,11 @@ public:
                 done = append_and_check_stop(tok);
                 continue;
             }
-            if (spec) {
+            if (have_dft && max_rs >= 1) {
+                const int32_t max_draft_allowed = std::min<int32_t>(std::min<int32_t>(11, max_rs), std::max<int32_t>(0, eff_max_tok - res.n_gen));
                 auto & dp = common_speculative_get_draft_params(spec, /*seq_id=*/ 1);
-                dp.drafting = true;
-                dp.n_max    = std::min(11, eff_max_tok - res.n_gen);
+                dp.drafting = (max_draft_allowed > 0);
+                dp.n_max    = max_draft_allowed;
                 dp.pos0     = dft_pos;
                 dp.id_last  = tok;
                 dp.prompt   = &running_prompt;
@@ -1033,14 +1074,25 @@ public:
                 dp.result_q = nullptr;
                 dp.temp     = 0.0f;
 
-                common_speculative_draft(spec);
+                if (dp.drafting) {
+                    const llama_pos dft_max_before = llama_memory_seq_pos_max(llama_get_memory(spec_init->context()), 1);
+                    if (dft_pos > 0 && dft_max_before >= 0 && dft_max_before + 1 != dft_pos) {
+                        dft_wipe_count++;
+                        std::fprintf(stderr, "[flashcua] WARN: dft KV desync (pos_max=%d vs dft_pos=%d, wipes=%llu)\n",
+                                     (int) dft_max_before, (int) dft_pos, (unsigned long long) dft_wipe_count);
+                    }
+                    common_speculative_draft(spec);
+                    // CRITICAL (matching llama-server server-context.cpp): remove the temporary noise-block
+                    // KV cells [dft_pos .. dft_pos + n_block - 1] immediately after draft() so the next
+                    // common_speculative_process() sees strictly consecutive p_first == p_last + 1 and
+                    // NEVER wipes ctx_dft's prompt + image feature KV cache!
+                    llama_memory_seq_rm(llama_get_memory(spec_init->context()), 1, dft_pos, -1);
+                }
 
-                // Lossless RIL Grammar-Constrained Draft Polishing:
-                // Enforce deterministic RIL delimiters ('!' after verb, '!"' after type/done/fail,
-                // '!»' after noop/wait, ',' after 3 X-digits, '»' after 3 Y-digits) BEFORE target
-                // verification (100% lossless greedy verification!).
-                if (cfg.ril_spec && (cfg.think_budget == 0 || gen_text.find("</think>") != std::string::npos)) {
-                    if (tok_bang != LLAMA_TOKEN_NULL && is_ril_verb(tok) && gen_text.find('!') == std::string::npos) {
+                // Lossless RIL Grammar-Constrained Draft Polishing (strictly on post-</think> view!):
+                const std::string ptv = post_think_view(gen_text);
+                if (cfg.ril_spec && max_draft_allowed > 0 && !ptv.empty()) {
+                    if (tok_bang != LLAMA_TOKEN_NULL && is_ril_verb(tok) && ptv.find('!') == std::string::npos) {
                         if (is_zero_verb(tok) && tok_close_guil != LLAMA_TOKEN_NULL) {
                             draft_out = { tok_bang, tok_close_guil };
                         } else if (is_quoted_verb(tok) && tok_quote != LLAMA_TOKEN_NULL) {
@@ -1059,7 +1111,7 @@ public:
                         }
                     } else if (tok_comma != LLAMA_TOKEN_NULL) {
                         int xd = 0, yd = 0; bool sc = false, is2 = false;
-                        parse_coord_state(gen_text, xd, sc, yd, is2);
+                        parse_coord_state(ptv, xd, sc, yd, is2);
                         if (is2 && !sc && xd == cfg.max_x_digits) {
                             if (draft_out.empty()) draft_out.push_back(tok_comma);
                             else draft_out[0] = tok_comma;
@@ -1068,7 +1120,7 @@ public:
                         }
                     }
                     // Trim any wasted draft tokens after '»' or completed 3-digit Y coordinate
-                    std::string sim = gen_text;
+                    std::string sim = ptv;
                     for (size_t j = 0; j < draft_out.size(); ++j) {
                         if (draft_out[j] == tok_im_end || draft_out[j] == tok_close_guil) {
                             draft_out.resize(j + 1);
@@ -1094,6 +1146,10 @@ public:
                                 break;
                             }
                         }
+                    }
+                    // Strictly clamp polished draft length to max_draft_allowed (<= n_rs_seq!)
+                    if ((int32_t) draft_out.size() > max_draft_allowed) {
+                        draft_out.resize((size_t) max_draft_allowed);
                     }
                 }
 
@@ -1156,14 +1212,15 @@ public:
                     common_speculative_accept(spec, /*seq_id=*/ 1, (uint16_t) n_acc);
                 }
             } else {
-                // Pure AR + RIL Grammar-Guided Zero-Cost Speculation (100% bit-exact greedy!)
+                // Pure AR + RIL Grammar-Guided Zero-Cost Speculation (gated on n_rs_seq >= 1 so recurrent GDN layers never desync!)
                 llama_token spec_tok = LLAMA_TOKEN_NULL;
-                if (cfg.ril_spec && (cfg.think_budget == 0 || gen_text.find("</think>") != std::string::npos)) {
-                    if (tok_bang != LLAMA_TOKEN_NULL && is_ril_verb(tok) && gen_text.find('!') == std::string::npos) {
+                const std::string ptv = post_think_view(gen_text);
+                if (cfg.ril_spec && max_rs >= 1 && !ptv.empty()) {
+                    if (tok_bang != LLAMA_TOKEN_NULL && is_ril_verb(tok) && ptv.find('!') == std::string::npos) {
                         spec_tok = tok_bang;
                     } else if (tok_comma != LLAMA_TOKEN_NULL) {
                         int xd = 0, yd = 0; bool sc = false, is2 = false;
-                        parse_coord_state(gen_text, xd, sc, yd, is2);
+                        parse_coord_state(ptv, xd, sc, yd, is2);
                         if (is2 && !sc && xd == cfg.max_x_digits) {
                             spec_tok = tok_comma;
                         }
@@ -1210,18 +1267,16 @@ public:
         res.dec_ms = now_ms() - t_dec0;
         res.ckpt_rows = ckpt_used_rows;
         res.tot_ms = now_ms() - t_all0;
-        if (cfg.think_budget > 0) {
-            // Strip <think>...</think> prefix and return the clean «...» RIL command
-            size_t end_th = gen_text.find("</think>");
-            size_t search_from = (end_th != std::string::npos) ? (end_th + 8) : 0;
-            size_t b = gen_text.find("«", search_from);
-            size_t e = (b != std::string::npos) ? gen_text.find("»", b) : std::string::npos;
+        if (active_think_budget > 0) {
+            // Strip <think>...</think> prefix and ONLY return a complete «...» strictly AFTER </think>
+            // (never leak raw <think> text back to RilReader so quoted thoughts can NEVER execute!).
+            const std::string ptv = post_think_view(gen_text);
+            size_t b = ptv.find("«");
+            size_t e = (b != std::string::npos) ? ptv.find("»", b) : std::string::npos;
             if (b != std::string::npos && e != std::string::npos) {
-                res.ril = gen_text.substr(b, e - b + 2); // "»" is 2 UTF-8 bytes
-            } else if (b != std::string::npos) {
-                res.ril = gen_text.substr(b);
+                res.ril = ptv.substr(b, e - b + 2); // "»" is 2 UTF-8 bytes
             } else {
-                res.ril = gen_text;
+                res.ril = "";
             }
         } else {
             res.ril = gen_text;
@@ -1231,7 +1286,7 @@ public:
         // real desktop apps immediately reuse unchanged top rows (titlebar/toolbar/header) on Step 2+
         // without waiting for 100% full-screen static certification! Still upgrades to bit-exact bg_embd
         // whenever 100% clean background certification completes (e.g. Aim Trainer).
-        if (cfg.row_ckpt && have_embd_cache && (int) embd_cache.size() == n_img_tok * n_embd_inp) {
+        if (cfg.row_ckpt && grid_aligned && have_embd_cache && (int) embd_cache.size() == n_img_tok * n_embd_inp) {
             if (!have_row_ckpts) {
                 build_row_checkpoints(w, h, embd_cache.data(), rel_pos);
             } else if (bg_just_completed && !row_ckpt_clean) {
@@ -1358,20 +1413,31 @@ int main(int argc, char ** argv) {
             break;
         }
         const uint32_t w = hdr[1], h = hdr[2], flags = hdr[3], task_len = hdr[4];
+        if (w < 64 || h < 64 || w > 4096 || h > 4096 || (w % 32 != 0) || (h % 32 != 0) || task_len > (1u << 20)) {
+            std::fprintf(stderr, "[flashcua] ERROR: invalid pipe header w=%u h=%u task_len=%u (must be 64..4096 & mult of 32)\n",
+                         w, h, task_len);
+            break;
+        }
         if (flags & 1u) {
             eng.reset_temporal_caches();
         }
+        // Optional dynamic per-frame gear shift: bit 2 (4) enables bits 16..23 as per-frame think_budget
+        // (and restores base_think_budget cleanly when bit 2 is unset!).
+        const int frame_think = (flags & 4u) ? (int) ((flags >> 16) & 0xFFu) : -1;
         if (task_len > 0) {
             std::string new_task(task_len, '\0');
             if (!read_exact(stdin, new_task.data(), task_len)) break;
             if (flags & 2u) {
                 // Fast post-image suffix note update (keeps Chunk-0 & GPU row_ckpts 100% hot!)
-                eng.set_post_img_note(new_task);
-            } else if (new_task != eng.cached_task) {
-                eng.set_task_and_prefix(new_task, eng.cfg.asst_prefix);
+                eng.set_post_img_note(new_task, frame_think);
+            } else {
+                if (new_task != eng.cached_task) {
+                    eng.set_task_and_prefix(new_task, eng.cfg.asst_prefix);
+                }
+                eng.set_post_img_note(eng.last_post_note, frame_think);
             }
-        } else if (flags & 2u) {
-            eng.set_post_img_note("");
+        } else {
+            eng.set_post_img_note((flags & 2u) ? "" : eng.last_post_note, frame_think);
         }
         const size_t nbytes = (size_t) w * h * 3;
         rgb.resize(nbytes);

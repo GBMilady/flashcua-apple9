@@ -12,3 +12,4 @@ default.metallib
 *.jpg
 *.log
 .DS_Store
+results/

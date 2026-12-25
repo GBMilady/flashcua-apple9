@@ -94,7 +94,7 @@ extern "C" int fcua_msr_scale_bgra_to_rgb_and_hist(
     uint32_t *     out_hist384,
     bool *         out_used_ase
 ) {
-    if (!ctx || !ctx->accel || !src_surface || dst_w <= 0 || dst_h <= 0 || !out_rgb) return -1;
+    if (!ctx || !ctx->accel || !src_surface || dst_w < 2 || dst_h < 2 || !out_rgb) return -1;
     @autoreleasepool {
         if (!ctx->dst_surf || ctx->dst_w != dst_w || ctx->dst_h != dst_h) {
             if (ctx->dst_surf) CFRelease(ctx->dst_surf);
@@ -108,11 +108,12 @@ extern "C" int fcua_msr_scale_bgra_to_rgb_and_hist(
         const int src_h = (int) IOSurfaceGetHeight(src_surface);
         if (src_w <= 0 || src_h <= 0) return -3;
 
-        // Clamp hardware ROI to valid source bounds (default: full frame)
-        int rx = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_x, 0, std::max(0, src_w - 2)) : 0;
-        int ry = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_y, 0, std::max(0, src_h - 2)) : 0;
-        int rw = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_w, 2, src_w - rx) : src_w;
-        int rh = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_h, 2, src_h - ry) : src_h;
+        // Silicon law (verified on M3 Pro MSR16 / Patch 0105): IosaColorManager HistogramOffsetX/Y/Width/Height
+        // operates in POST-SCALER OUTPUT (dst_w x dst_h) coordinates, NOT src_w x src_h!
+        int rx = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_x, 0, std::max(0, dst_w - 2)) : 0;
+        int ry = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_y, 0, std::max(0, dst_h - 2)) : 0;
+        int rw = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_w, 2, std::max(2, dst_w - rx)) : dst_w;
+        int rh = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_h, 2, std::max(2, dst_h - ry)) : dst_h;
 
         // Engage MSR_ASE_CORE (0x09b) DirectionalScalingEnable when upscaling (MinAseSource >= 32)
         const bool want_ase = (dst_w > src_w || dst_h > src_h) && src_w >= 32 && src_h >= 32;
@@ -133,34 +134,43 @@ extern "C" int fcua_msr_scale_bgra_to_rgb_and_hist(
 
         int kr = ctx->fn_xfer(ctx->accel, src_surface, ctx->dst_surf, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
         bool used_ase = (kr == 0 && want_ase);
+        bool hist_ok  = (kr == 0 && want_hist);
 
         // Graceful fallback if combining ASE + Histogram is rejected for an unusual ratio: try histogram-only, then plain MSR
         if (kr != 0 && want_ase) {
             [opts removeObjectForKey:@"DirectionalScalingEnable"];
             kr = ctx->fn_xfer(ctx->accel, src_surface, ctx->dst_surf, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
             used_ase = false;
+            hist_ok  = (kr == 0 && want_hist);
         }
         if (kr != 0 && want_hist) {
             kr = ctx->fn_xfer(ctx->accel, src_surface, ctx->dst_surf, (__bridge CFDictionaryRef) @{}, nullptr, nullptr, nullptr);
+            hist_ok = false;
             if (out_hist384) std::memset(out_hist384, 0, 384 * sizeof(uint32_t));
         }
         if (kr != 0) return kr;
 
         if (out_used_ase) *out_used_ase = used_ase;
 
-        if (want_hist) {
+        if (hist_ok) {
             std::memset(ctx->hbuf, 0, sizeof(ctx->hbuf));
             int hkr = ctx->fn_get_hist(ctx->accel, ctx->hbuf);
-            if (hkr == 0 && ctx->hbuf[0] == 128) {
-                std::memcpy(out_hist384, &ctx->hbuf[1], 384 * sizeof(uint32_t));
-            } else {
-                std::memset(out_hist384, 0, 384 * sizeof(uint32_t));
+            const uint32_t n_bins = ctx->hbuf[0]; // Hardware writes 3x128 bins (hbuf[0]==128) + metadata up to index 391
+            std::memset(out_hist384, 0, 384 * sizeof(uint32_t));
+            if (hkr == 0 && n_bins > 0 && n_bins <= 128) {
+                std::memcpy(out_hist384, &ctx->hbuf[1], (size_t)(n_bins * 3) * sizeof(uint32_t));
             }
         }
 
         // Convert hardware-scaled 32BGRA IOSurface -> tightly-packed RGB24 via Accelerate SIMD (<0.05 ms)
-        IOSurfaceLock(ctx->dst_surf, kIOSurfaceLockReadOnly, nullptr);
+        if (IOSurfaceLock(ctx->dst_surf, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+            return -4;
+        }
         void * base = IOSurfaceGetBaseAddress(ctx->dst_surf);
+        if (!base) {
+            IOSurfaceUnlock(ctx->dst_surf, kIOSurfaceLockReadOnly, nullptr);
+            return -5;
+        }
         size_t bpr  = IOSurfaceGetBytesPerRow(ctx->dst_surf);
         vImage_Buffer srcBuf = { base, (vImagePixelCount) dst_h, (vImagePixelCount) dst_w, bpr };
         vImage_Buffer dstBuf = { out_rgb, (vImagePixelCount) dst_h, (vImagePixelCount) dst_w, (size_t) dst_w * 3 };

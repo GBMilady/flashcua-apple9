@@ -20,7 +20,11 @@ final class SandboxController: NSObject, NSWindowDelegate {
 
     override init() {
         let screens = NSScreen.screens
-        let targetScreen = screens.count > 1 ? screens[1] : screens[0]
+        guard let fallbackScreen = screens.first else {
+            fputs("[sandbox] ERROR: no screens available\n", stderr)
+            exit(1)
+        }
+        let targetScreen = screens.count > 1 ? screens[1] : fallbackScreen
         let screen = targetScreen.visibleFrame
         let w: CGFloat = 720
         let h: CGFloat = 440
@@ -127,6 +131,8 @@ final class SandboxController: NSObject, NSWindowDelegate {
     }
 
     func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         print("[sandbox] READY windowID=\(window.windowNumber) frame=(\(Int(window.frame.minX)),\(Int(window.frame.minY)) \(Int(window.frame.width))x\(Int(window.frame.height)))")
         fflush(stdout)

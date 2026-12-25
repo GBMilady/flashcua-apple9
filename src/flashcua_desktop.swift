@@ -14,6 +14,7 @@ import Carbon.HIToolbox
 import CoreGraphics
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 import IOSurface
 import ScreenCaptureKit
@@ -78,16 +79,24 @@ struct RilReader {
             if c == "\\" { escape = "\\"; return (nil, false) }
             return c == "\"" ? (nil, true) : (String(c), false)
         }
-        escape.append(c)
-        if escape.count == 2 {
+        if escape == "\\" {
             switch c {
             case "n": escape = ""; return ("\n", false)
             case "t": escape = ""; return ("\t", false)
             case "r": escape = ""; return ("\r", false)
-            case "u": return (nil, false)
+            case "u": escape = "\\u"; return (nil, false)
             default:  escape = ""; return (String(c), false)
             }
         }
+        // In \uXXXX escape: only consume ASCII hex digits so Windows paths ("C:\users") or unterminated "\u"" never eat quotes/»!
+        let isHex = c.isASCII && (c.isNumber || ("a"..."f").contains(c.lowercased()))
+        if !isHex {
+            let literal = escape
+            escape = ""
+            if c == "\"" { return (literal, true) }
+            return (literal + String(c), false)
+        }
+        escape.append(c)
         if escape.count == 6 {
             let v = UInt32(escape.dropFirst(2), radix: 16)
             escape = ""
@@ -134,18 +143,31 @@ struct RilReader {
                 word.append(c)
             }
         case .quoted:
-            let (s, done) = inString(c)
-            if let s { word += s }
-            if done {
+            if c == "»" && escape.isEmpty {
+                // Recover cleanly from unterminated quoted argument so trailing actions aren't swallowed
                 if inKeys { keys.append(word) } else { args.append(word) }
-                word = ""; at = .args
+                word = ""; endEvent(); at = .outside
+            } else {
+                let (s, done) = inString(c)
+                if let s { word += s }
+                if done {
+                    if inKeys { keys.append(word) } else { args.append(word) }
+                    word = ""; at = .args
+                }
             }
         case .typed:
-            let (s, done) = inString(c)
-            if let s { run += s }
-            if done {
-                if !run.isEmpty { out.append(.text(run)); run = "" }
-                at = .after
+            if c == "»" && escape.isEmpty {
+                // Recover cleanly from unterminated type!"...»
+                out.append(.text(run)); run = ""
+                name = ""; args = []; keys = []; inKeys = false
+                at = .outside
+            } else {
+                let (s, done) = inString(c)
+                if let s { run += s }
+                if done {
+                    out.append(.text(run)); run = ""
+                    at = .after
+                }
             }
         case .after:
             if c == ">" { endEvent(); at = .name }
@@ -172,6 +194,7 @@ final class DesktopHands {
     let postToPidOnly: Bool
     let dry: Bool
     let keepPointer: Bool
+    let checkAbort: () -> Bool
     static let mark: Int64 = 0x4C495645
 
     private let src = CGEventSource(stateID: .hidSystemState)
@@ -180,14 +203,32 @@ final class DesktopHands {
     private var heldFlags: CGEventFlags = []
     private var mouseHeld = false
 
-    init(area: @escaping () -> CGRect, targetPid: pid_t? = nil, postToPidOnly: Bool = false, dry: Bool = false, keepPointer: Bool = false) {
+    init(area: @escaping () -> CGRect, targetPid: pid_t? = nil, postToPidOnly: Bool = false, dry: Bool = false, keepPointer: Bool = false, checkAbort: @escaping () -> Bool = { false }) {
         self.area = area
         self.targetPid = targetPid
         self.postToPidOnly = postToPidOnly
         self.dry = dry
         self.keepPointer = keepPointer
-        self.at = CGEvent(source: nil)?.location ?? .zero
+        self.checkAbort = checkAbort
+        let r = area()
+        self.at = CGPoint(x: r.midX, y: r.midY)
         self.src?.localEventsSuppressionInterval = 0
+    }
+
+    private func clampToArea(_ p: CGPoint) -> CGPoint {
+        let r = area()
+        guard r.width > 1 && r.height > 1 else { return p }
+        return CGPoint(
+            x: min(max(p.x, r.minX), r.maxX - 1.0),
+            y: min(max(p.y, r.minY), r.maxY - 1.0)
+        )
+    }
+
+    private func warpIfNeeded(_ p: CGPoint) {
+        if !postToPidOnly {
+            CGWarpMouseCursorPosition(p)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
     }
 
     static func problem(_ s: RilStep) -> String? {
@@ -256,7 +297,7 @@ final class DesktopHands {
                 body()
             }
             if let savedCursor, !mouseHeld,
-               ["click", "right", "middle", "double", "double_click", "triple", "drag", "scroll"].contains(name) {
+               ["click", "right", "middle", "double", "double_click", "triple", "drag", "scroll", "mouseup"].contains(name) {
                 let settleUs: UInt32 = (name == "double" || name == "double_click" || name == "triple") ? 110_000 : 55_000
                 usleep(settleUs)
                 CGWarpMouseCursorPosition(savedCursor)
@@ -318,14 +359,14 @@ final class DesktopHands {
             (.otherMouseDown, .otherMouseUp)
         if let p {
             at = p
-            if !postToPidOnly {
-                CGWarpMouseCursorPosition(p)
-                CGAssociateMouseAndMouseCursorPosition(1)
-            }
-            mouse(.mouseMoved, .left, 0, f)
-            gap(10)
+        } else {
+            at = clampToArea(at)
         }
+        warpIfNeeded(at)
+        mouse(.mouseMoved, .left, 0, f)
+        gap(10)
         for k in 1...n {
+            if checkAbort() { return }
             mouse(d, b, Int64(k), f)
             gap(12)
             mouse(u, b, Int64(k), f)
@@ -342,23 +383,26 @@ final class DesktopHands {
         case "triple":       click(mappedPoint(a, 0), .left, 3, f)
         case "move":
             if let p = mappedPoint(a, 0) {
-                if mouseHeld { glide(p, f) } else { at = p; mouse(.mouseMoved, .left, 0, f) }
+                if mouseHeld { glide(p, f) } else { at = p; warpIfNeeded(p); mouse(.mouseMoved, .left, 0, f) }
             }
         case "mousedown":
-            if let p = mappedPoint(a, 0) { at = p; mouse(.mouseMoved, .left, 0, f); gap(4) }
+            at = mappedPoint(a, 0) ?? clampToArea(at)
+            warpIfNeeded(at); mouse(.mouseMoved, .left, 0, f); gap(4)
             mouse(.leftMouseDown, .left, 1, f)
             mouseHeld = true
         case "mouseup":
-            if let p = mappedPoint(a, 0) { glide(p, f) }
+            if let p = mappedPoint(a, 0) { glide(p, f) } else { at = clampToArea(at) }
             mouse(.leftMouseUp, .left, 1, f)
             mouseHeld = false
         case "drag":
             guard let p = mappedPoint(a, 0), let to = mappedPoint(a, 2) else { return }
-            at = p; mouse(.mouseMoved, .left, 0, f); gap(5)
+            at = p; warpIfNeeded(p); mouse(.mouseMoved, .left, 0, f); gap(5)
             mouse(.leftMouseDown, .left, 1, f); gap(12)
             for k in 1...12 {
+                if checkAbort() { break }
                 at = CGPoint(x: p.x + (to.x - p.x) * Double(k) / 12.0,
                              y: p.y + (to.y - p.y) * Double(k) / 12.0)
+                warpIfNeeded(at)
                 mouse(.leftMouseDragged, .left, 1, f)
                 gap(5)
             }
@@ -366,7 +410,8 @@ final class DesktopHands {
             mouse(.leftMouseUp, .left, 1, f)
         case "scroll":
             guard let n = a.first.flatMap(Double.init) else { return }
-            if let p = mappedPoint(a, 1) { at = p; mouse(.mouseMoved, .left, 0, f); gap(4) }
+            at = mappedPoint(a, 1) ?? clampToArea(at)
+            warpIfNeeded(at); mouse(.mouseMoved, .left, 0, f); gap(4)
             let lines = Int32(min(max(n * 3.0, -300.0), 300.0))
             let e = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0)
             e?.location = at
@@ -394,9 +439,11 @@ final class DesktopHands {
 
     private func typeUnicode(_ t: String) {
         for (idx, line) in t.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            if checkAbort() { return }
             if idx > 0 { tap(CGKeyCode(kVK_Return), []) }
             var u = Array(line.utf16)[...]
             while !u.isEmpty {
+                if checkAbort() { return }
                 var n = min(20, u.count)
                 if n < u.count, UTF16.isLeadSurrogate(u[u.startIndex + n - 1]) { n -= 1 }
                 let chunk = Array(u.prefix(n))
@@ -415,8 +462,10 @@ final class DesktopHands {
     private func glide(_ p: CGPoint, _ f: CGEventFlags) {
         let s = at
         for k in 1...10 {
+            if checkAbort() { return }
             at = CGPoint(x: s.x + (p.x - s.x) * Double(k) / 10.0,
                          y: s.y + (p.y - s.y) * Double(k) / 10.0)
+            warpIfNeeded(at)
             mouse(.leftMouseDragged, .left, 1, f)
             gap(4)
         }
@@ -504,9 +553,14 @@ final class DesktopHands {
 
     private func press(_ k: [String]) {
         let f = flags(k).union(heldFlags)
+        let hasShortcutMod = !f.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
         let plain = k.filter { DesktopHands.modifiers[$0.lowercased()] == nil }
         for x in plain {
             if let c = DesktopHands.codes[x.lowercased()] {
+                tap(c, f)
+            } else if hasShortcutMod && x.count == 1 && (x.first?.isLetter ?? false),
+                      let (c, _) = DesktopHands.character(x.lowercased()) {
+                // Never silently inject .maskShift for capitalized shortcuts like key!cmd+A / key!cmd+B!
                 tap(c, f)
             } else if let (c, shift) = DesktopHands.character(x) {
                 tap(c, shift ? f.union(.maskShift) : f)
@@ -520,7 +574,9 @@ final class DesktopHands {
         var out: [String] = []
         for raw in a {
             if raw.count > 1 && raw.contains("+") {
-                for part in raw.split(separator: "+") {
+                // Preserve literal "+" at the end of a chord like "cmd++" -> ["cmd", "plus"]
+                let norm = raw.hasSuffix("++") ? String(raw.dropLast(2)) + "+plus" : raw
+                for part in norm.split(separator: "+") {
                     let s = part.trimmingCharacters(in: .whitespaces)
                     if !s.isEmpty { out.append(s) }
                 }
@@ -630,30 +686,48 @@ final class LiveAXGrounder {
         return ""
     }
 
-    struct SnapshotResult {
-        let stateLine: String        // Live readouts + window title (placed right before Next: for max recency!)
-        let uiLine: String           // Task-filtered clickable UI["label"@(X,Y) ...]
-        let coordsToLabel: [(x: Int, y: Int, label: String)]
+    struct LabelTarget {
+        let x: Int
+        let y: Int
+        let rect: CGRect // normalized 0..999 box
+        let label: String
     }
 
-    static func snapshot(pid: pid_t, area: CGRect, taskHint: String = "", maxItems: Int = 18) -> SnapshotResult {
-        let empty = SnapshotResult(stateLine: "", uiLine: "", coordsToLabel: [])
+    struct SnapshotResult {
+        let stateLine: String        // Live readouts + window title (placed right before Next: for max recency!)
+        let shortState: String       // Compact key readout value for state-transition history (e.g. "546" or "nei-chan-target")
+        let uiLine: String           // Task-filtered clickable UI["label"@(X,Y) ...]
+        let liveFrame: CGRect?       // Current AXWindow frame so eyes.area stays synced on window move/resize
+        let coordsToLabel: [LabelTarget]
+    }
+
+    static func snapshot(pid: pid_t, area: CGRect, taskHint: String = "", maxItems: Int = 18, checkAbort: () -> Bool = { false }) -> SnapshotResult {
+        let empty = SnapshotResult(stateLine: "", shortState: "", uiLine: "", liveFrame: nil, coordsToLabel: [])
         guard AXIsProcessTrusted(), area.width > 10, area.height > 10 else { return empty }
         let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.20) // Never block worker thread on a hung app!
         guard let wins = attr(appEl, kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty else { return empty }
 
         // Match exact AXWindow closest to captured SCWindow rect
         var bestWin = wins[0]
         var bestDist = Double.greatestFiniteMagnitude
+        var bestRect: CGRect? = nil
         for w in wins {
             if let p = pt(w, kAXPositionAttribute), let s = sz(w, kAXSizeAttribute) {
                 let d = hypot(p.x - area.minX, p.y - area.minY) + hypot(s.width - area.width, s.height - area.height)
-                if d < bestDist { bestDist = d; bestWin = w }
+                if d < bestDist {
+                    bestDist = d
+                    bestWin = w
+                    if s.width >= 80 && s.height >= 80 {
+                        bestRect = CGRect(origin: p, size: s)
+                    }
+                }
             }
         }
+        let effArea = bestRect ?? area
 
         // Tokenize task keywords for relevance scoring (keeps AX suffix compact <80 tokens!)
-        let stopWords: Set<String> = ["the", "and", "for", "with", "that", "this", "from", "into", "then", "once", "until", "click", "double", "type", "press", "using", "output", "done", "call", "wait", "your", "when", "what", "visible", "screen", "window", "button", "buttons", "field", "input", "area", "scroll", "down", "inside", "named", "open", "exact", "show", "shown", "page", "command", "bold", "select", "all"]
+        let stopWords: Set<String> = ["the", "and", "for", "with", "that", "this", "from", "into", "then", "once", "until", "click", "double", "type", "press", "using", "output", "call", "wait", "your", "when", "what", "visible", "screen", "window", "button", "buttons", "field", "input", "area", "scroll", "down", "inside", "named", "exact", "show", "shown", "page", "command"]
         let rawWords = taskHint.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
         var taskTerms: Set<String> = Set(rawWords.filter { $0.count >= 2 && !stopWords.contains($0) })
         for ch in taskHint {
@@ -666,11 +740,10 @@ final class LiveAXGrounder {
         if taskHint.contains("-") || taskHint.lowercased().contains("subtract") { taskTerms.formUnion(["subtract", "-", "−"]) }
         if taskHint.contains("/") || taskHint.contains("÷") || taskHint.lowercased().contains("divide") { taskTerms.formUnion(["divide", "÷"]) }
         if taskHint.contains("=") || taskHint.lowercased().contains("equal") { taskTerms.formUnion(["equals", "="]) }
-        let wantsUrlBar = taskHint.lowercased().contains("url") || taskHint.lowercased().contains("address bar")
 
         let winTitle = str(bestWin, kAXTitleAttribute)
         var readouts: [String] = []
-        struct Cand { let score: Int; let order: Int; let entry: String; let x: Int; let y: Int; let label: String }
+        struct Cand { let score: Int; let order: Int; let entry: String; let target: LabelTarget }
         var cands: [Cand] = []
         var seen: Set<String> = []
         var visited = 0
@@ -680,9 +753,21 @@ final class LiveAXGrounder {
             "AXTextArea", "AXComboBox", "AXPopUpButton", "AXMenuButton", "AXMenuItem",
             "AXLink", "AXRow", "AXOutlineRow", "AXCell", "AXTab", "AXDisclosureTriangle"
         ]
+        let chromeNoiseSet: Set<String> = [
+            "close", "minimize", "zoom", "full screen", "sidebar", "back", "forward",
+            "share", "new tab", "show tab overview"
+        ]
 
-        func walk(_ el: AXUIElement, depth: Int, inWeb: Bool) {
-            if depth > (inWeb ? 14 : 11) || visited >= 700 { return }
+        // Breadth-first traversal so deep sidebars/DOM headers NEVER starve the main content pane!
+        var queue: [(el: AXUIElement, depth: Int, inWeb: Bool)] = [(bestWin, 0, false)]
+        var qHead = 0
+        while qHead < queue.count && visited < 1200 {
+            if checkAbort() { break }
+            let item = queue[qHead]; qHead += 1
+            let el = item.el
+            let depth = item.depth
+            let inWeb = item.inWeb
+            if depth > (inWeb ? 18 : 14) { continue }
             visited += 1
             let role = str(el, kAXRoleAttribute)
             let nowInWeb = inWeb || role == "AXWebArea"
@@ -690,10 +775,29 @@ final class LiveAXGrounder {
             if role == "AXStaticText" && readouts.count < 3 {
                 let d = str(el, kAXDescriptionAttribute)
                 let v = str(el, kAXValueAttribute)
-                if !d.isEmpty && !v.isEmpty && v.count <= 40 {
-                    let cleanD = d.replacingOccurrences(of: "\"", with: "'")
+                if !v.isEmpty && v.count <= 48 {
                     let cleanV = v.replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\n", with: " ")
-                    readouts.append("\(cleanD)=\"\(cleanV)\"")
+                    if !d.isEmpty {
+                        let cleanD = d.replacingOccurrences(of: "\"", with: "'")
+                        readouts.append("\(cleanD)=\"\(cleanV)\"")
+                    } else if cleanV.count >= 2 && cleanV != winTitle && readouts.count < 2 {
+                        readouts.append("txt=\"\(cleanV)\"")
+                    }
+                }
+            }
+            // Capture compact trailing output lines for Terminal / shell AXTextArea (exact OCR of latest stdout!)
+            if role == "AXTextArea" && readouts.count < 3 {
+                let d = str(el, kAXDescriptionAttribute).lowercased()
+                if d == "shell" || d.contains("terminal") {
+                    let v = (attr(el, kAXValueAttribute) as? String) ?? ""
+                    let nonEmpty = v.split(separator: "\n", omittingEmptySubsequences: true)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty && !$0.hasPrefix("░") && !$0.hasPrefix("❯") && !$0.hasPrefix("$") }
+                    if !nonEmpty.isEmpty {
+                        let tail = nonEmpty.suffix(3).joined(separator: " | ")
+                        let clipped = tail.count > 96 ? String(tail.suffix(96)) : tail
+                        readouts.append("tail=\"\(clipped.replacingOccurrences(of: "\"", with: "'"))\"")
+                    }
                 }
             }
 
@@ -703,7 +807,7 @@ final class LiveAXGrounder {
                s.width >= 6 && s.height >= 6 {
                 let cx = p.x + s.width * 0.5
                 let cy = p.y + s.height * 0.5
-                if cx >= area.minX && cx <= area.maxX && cy >= area.minY && cy <= area.maxY {
+                if cx >= effArea.minX && cx <= effArea.maxX && cy >= effArea.minY && cy <= effArea.maxY {
                     var label = str(el, kAXTitleAttribute)
                     if label.isEmpty { label = str(el, "AXFilename") }
                     if label.isEmpty { label = str(el, kAXDescriptionAttribute) }
@@ -714,37 +818,45 @@ final class LiveAXGrounder {
                         label = firstChildLabel(el)
                     }
                     let low = label.lowercased()
-                    let isChromeNoise = ["close", "minimize", "zoom", "full screen", "sidebar", "back", "forward", "share", "new tab", "show tab overview"].contains(low)
-                        || (!wantsUrlBar && (low.contains("smart search") || low.contains("address and search")))
+                    let explicitlyRequested = taskTerms.contains(where: { low == $0 || ($0.count >= 3 && low.contains($0)) })
+                    let isChromeNoise = !explicitlyRequested && (
+                        chromeNoiseSet.contains(low) ||
+                        low.contains("smart search") || low.contains("address and search")
+                    )
                     if !label.isEmpty && !isChromeNoise {
-                        let nx = Int(min(999, max(0, ((cx - area.minX) / max(1.0, area.width - 1.0) * 999.0).rounded())))
-                        let ny = Int(min(999, max(0, ((cy - area.minY) / max(1.0, area.height - 1.0) * 999.0).rounded())))
+                        let invW = 999.0 / max(1.0, effArea.width - 1.0)
+                        let invH = 999.0 / max(1.0, effArea.height - 1.0)
+                        let nx = Int(min(999, max(0, ((cx - effArea.minX) * invW).rounded())))
+                        let ny = Int(min(999, max(0, ((cy - effArea.minY) * invH).rounded())))
+                        let nRect = CGRect(
+                            x: max(0.0, (p.x - effArea.minX) * invW),
+                            y: max(0.0, (p.y - effArea.minY) * invH),
+                            width: min(999.0, s.width * invW),
+                            height: min(999.0, s.height * invH)
+                        )
                         let clean = label.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "'")
                         let clipped = clean.count > 26 ? String(clean.prefix(26)) : clean
                         let entry = "\"\(clipped)\"@(\(nx),\(ny))"
                         if !seen.contains(entry) {
                             seen.insert(entry)
-                            var score = 0
+                            var score = 1 // Keep visible controls discoverable even if task uses synonyms
                             for term in taskTerms {
-                                if low == term { score += 10 }
-                                else if term.count >= 2 && low.contains(term) { score += 5 }
+                                if low == term { score += 12 }
+                                else if term.count >= 2 && low.contains(term) { score += 6 }
                             }
-                            if nowInWeb && (role == "AXSearchField" || role == "AXTextField") { score += 4 }
+                            if role == "AXSearchField" || role == "AXTextField" || role == "AXTextArea" { score += 3 }
                             if isFinderIcon || role == "AXRow" || role == "AXOutlineRow" { score += 2 }
-                            if score > 0 {
-                                cands.append(Cand(score: score, order: cands.count, entry: entry, x: nx, y: ny, label: clipped))
-                            }
+                            let tgt = LabelTarget(x: nx, y: ny, rect: nRect, label: clipped)
+                            cands.append(Cand(score: score, order: cands.count, entry: entry, target: tgt))
                         }
                     }
                 }
             }
 
             if let ch = attr(el, kAXChildrenAttribute) as? [AXUIElement] {
-                for c in ch { walk(c, depth: depth + 1, inWeb: nowInWeb) }
+                for c in ch { queue.append((c, depth + 1, nowInWeb)) }
             }
         }
-
-        walk(bestWin, depth: 0, inWeb: false)
 
         cands.sort { ($0.score != $1.score) ? ($0.score > $1.score) : ($0.order < $1.order) }
         let topCands = Array(cands.prefix(maxItems))
@@ -756,25 +868,41 @@ final class LiveAXGrounder {
         }
         stateParts.append(contentsOf: readouts)
         let stateLine = stateParts.isEmpty ? "" : "State: " + stateParts.joined(separator: " ")
+        let shortState: String = {
+            if let first = readouts.first {
+                return first.count > 28 ? String(first.prefix(28)) : first
+            }
+            return winTitle.count > 24 ? String(winTitle.prefix(24)) : winTitle
+        }()
 
-        var uiLine = ""
-        if !topCands.isEmpty {
-            let uiList = topCands.map { $0.entry }.joined(separator: " ")
-            let clippedUI = uiList.count > 320 ? String(uiList.prefix(320)) : uiList
-            uiLine = "UI[\(clippedUI)]"
+        // Assemble UI[...] by whole entries ONLY (never slice mid-coordinate!)
+        var uiEntries: [String] = []
+        var uiLen = 0
+        for c in topCands {
+            let addLen = (uiEntries.isEmpty ? 0 : 1) + c.entry.count
+            if uiLen + addLen > 320 { break }
+            uiEntries.append(c.entry)
+            uiLen += addLen
         }
+        let uiLine = uiEntries.isEmpty ? "" : "UI[\(uiEntries.joined(separator: " "))]"
         return SnapshotResult(
             stateLine: stateLine,
+            shortState: shortState,
             uiLine: uiLine,
-            coordsToLabel: topCands.map { ($0.x, $0.y, $0.label) }
+            liveFrame: bestRect,
+            coordsToLabel: topCands.map { $0.target }
         )
     }
 
-    static func nearestLabel(_ c2l: [(x: Int, y: Int, label: String)], rx: Double, ry: Double) -> String? {
+    static func nearestLabel(_ c2l: [LabelTarget], rx: Double, ry: Double) -> String? {
+        let pt = CGPoint(x: rx, y: ry)
         var best: (d: Double, label: String)?
         for item in c2l {
-            let d = hypot(Double(item.x) - rx, Double(item.y) - ry)
-            if d <= 45.0 && (best == nil || d < best!.d) { best = (d, item.label) }
+            let expanded = item.rect.insetBy(dx: -12.0, dy: -12.0)
+            if expanded.contains(pt) {
+                let d = hypot(Double(item.x) - rx, Double(item.y) - ry)
+                if best == nil || d < best!.d { best = (d, item.label) }
+            }
         }
         return best?.label
     }
@@ -786,28 +914,44 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     private(set) var w: Int
     private(set) var h: Int
     private var stream: SCStream?
+    private var streamCfg: SCStreamConfiguration?
+    private var isWindowCapture = false
     private let q = DispatchQueue(label: "flashcua.desktop.eyes", qos: .userInteractive)
     private let cond = NSCondition()
-    private var scaledBGRA: [UInt8]
+    private let metaLock = NSLock()
+    private var scratchBGRA: [UInt8]
+    private var scratchRGB: [UInt8]
+    private var scratchHist = [UInt32](repeating: 0, count: 384)
     private var latestRGB: [UInt8]
     private var prevRGB: [UInt8]
     private var latestHist = [UInt32](repeating: 0, count: 384)
     private var prevHist   = [UInt32](repeating: 0, count: 384)
+    private var lastPB: CVPixelBuffer?
     private var hasHwHist = false
     private(set) var hwMsrActive = false
-    private(set) var hwAseActive = false
+    private var _hwAseActive = false
+    var hwAseActive: Bool { metaLock.lock(); defer { metaLock.unlock() }; return _hwAseActive }
     private var msrCtx: OpaquePointer?
-    var roiNorm: (x: Int, y: Int, w: Int, h: Int)? = nil // Optional 0..999 hardware ROI for IosaColorManager histogram!
+    private var _roiNorm: (x: Int, y: Int, w: Int, h: Int)? = nil
+    var roiNorm: (x: Int, y: Int, w: Int, h: Int)? {
+        get { metaLock.lock(); defer { metaLock.unlock() }; return _roiNorm }
+        set { metaLock.lock(); _roiNorm = newValue; metaLock.unlock() }
+    }
     private var frameSeq: Int = 0
     private var frameTimeMs: Double = 0.0
-    var area: CGRect = .zero
+    private var _area: CGRect = .zero
+    var area: CGRect {
+        get { metaLock.lock(); defer { metaLock.unlock() }; return _area }
+        set { metaLock.lock(); _area = newValue; metaLock.unlock() }
+    }
     var targetLabel: String = ""
     var targetPid: pid_t? = nil
 
     init(w: Int, h: Int, enableMsr: Bool = true) {
         self.w = w
         self.h = h
-        self.scaledBGRA = [UInt8](repeating: 0, count: w * h * 4)
+        self.scratchBGRA = [UInt8](repeating: 0, count: w * h * 4)
+        self.scratchRGB = [UInt8](repeating: 0, count: w * h * 3)
         self.latestRGB = [UInt8](repeating: 0, count: w * h * 3)
         self.prevRGB = [UInt8](repeating: 0, count: w * h * 3)
         self.msrCtx = enableMsr ? fcua_msr_create() : nil
@@ -815,19 +959,115 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     deinit {
-        if let ctx = msrCtx { fcua_msr_destroy(ctx) }
+        stopSync()
+    }
+
+    private func convertPixelBuffer(_ pb: CVPixelBuffer, dstW: Int, dstH: Int,
+                                    outRGB: inout [UInt8], outBGRA: inout [UInt8], outHist: inout [UInt32]) -> (usedAse: Bool, hasHist: Bool) {
+        let srcW = CVPixelBufferGetWidth(pb)
+        let srcH = CVPixelBufferGetHeight(pb)
+        if outRGB.count != dstW * dstH * 3 { outRGB = [UInt8](repeating: 0, count: dstW * dstH * 3) }
+        if outBGRA.count != dstW * dstH * 4 { outBGRA = [UInt8](repeating: 0, count: dstW * dstH * 4) }
+
+        var didHwMsr = false
+        var usedAse = false
+        var histOk = false
+        if let ctx = msrCtx, let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            var rx = 0, ry = 0, rw = 0, rh = 0
+            if let rn = roiNorm {
+                // IosaColorManager HistogramOffsetX/Y/Width/Height operates in post-scaler OUTPUT (dstW x dstH) coords!
+                rx = Int(Double(rn.x) / 999.0 * Double(dstW))
+                ry = Int(Double(rn.y) / 999.0 * Double(dstH))
+                rw = max(2, Int(Double(rn.w) / 999.0 * Double(dstW)))
+                rh = max(2, Int(Double(rn.h) / 999.0 * Double(dstH)))
+            }
+            let rc: Int32 = outRGB.withUnsafeMutableBufferPointer { rgbBuf in
+                outHist.withUnsafeMutableBufferPointer { histBuf in
+                    fcua_msr_scale_bgra_to_rgb_and_hist(
+                        ctx, surf, Int32(dstW), Int32(dstH),
+                        Int32(rx), Int32(ry), Int32(rw), Int32(rh),
+                        rgbBuf.baseAddress, histBuf.baseAddress, &usedAse
+                    )
+                }
+            }
+            if rc == 0 {
+                didHwMsr = true
+                histOk = outHist.contains(where: { $0 != 0 })
+            }
+        }
+        if !didHwMsr {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                let srcStride = CVPixelBufferGetBytesPerRow(pb)
+                outBGRA.withUnsafeMutableBufferPointer { dstB in
+                    var srcBuf = vImage_Buffer(data: base, height: vImagePixelCount(srcH), width: vImagePixelCount(srcW), rowBytes: srcStride)
+                    var dstBuf = vImage_Buffer(data: dstB.baseAddress!, height: vImagePixelCount(dstH), width: vImagePixelCount(dstW), rowBytes: dstW * 4)
+                    vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
+
+                    outRGB.withUnsafeMutableBufferPointer { rgbBuf in
+                        var outRGBBuf = vImage_Buffer(data: rgbBuf.baseAddress!, height: vImagePixelCount(dstH), width: vImagePixelCount(dstW), rowBytes: dstW * 3)
+                        vImageConvert_BGRA8888toRGB888(&dstBuf, &outRGBBuf, vImage_Flags(kvImageNoFlags))
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+            histOk = false
+        }
+        return (usedAse, histOk)
     }
 
     func setOutputSize(w newW: Int, h newH: Int) {
-        cond.lock()
-        defer { cond.unlock() }
-        if w == newW && h == newH { return }
-        w = newW
-        h = newH
-        scaledBGRA = [UInt8](repeating: 0, count: newW * newH * 4)
-        latestRGB = [UInt8](repeating: 0, count: newW * newH * 3)
-        prevRGB = [UInt8](repeating: 0, count: newW * newH * 3)
-        frameSeq = 0
+        // Rescale retained lastPB immediately on serial queue q so static windows NEVER timeout after adaptive zoom!
+        q.sync {
+            if self.w == newW && self.h == newH { return }
+            self.w = newW
+            self.h = newH
+            self.scratchBGRA = [UInt8](repeating: 0, count: newW * newH * 4)
+            self.scratchRGB = [UInt8](repeating: 0, count: newW * newH * 3)
+            var rescaledOk = false
+            var usedAse = false
+            var histOk = false
+            if let pb = self.lastPB {
+                let r = self.convertPixelBuffer(pb, dstW: newW, dstH: newH,
+                                                outRGB: &self.scratchRGB, outBGRA: &self.scratchBGRA, outHist: &self.scratchHist)
+                usedAse = r.usedAse; histOk = r.hasHist; rescaledOk = true
+            }
+            self.cond.lock()
+            if rescaledOk {
+                self.latestRGB = self.scratchRGB
+                self.prevRGB = self.scratchRGB
+                self.latestHist = self.scratchHist
+                self.prevHist = self.scratchHist
+                self.hasHwHist = histOk
+                self.frameTimeMs = Clock.ms()
+                if self.frameSeq == 0 { self.frameSeq = 1 }
+            } else {
+                self.latestRGB = [UInt8](repeating: 0, count: newW * newH * 3)
+                self.prevRGB = [UInt8](repeating: 0, count: newW * newH * 3)
+                self.frameSeq = 0
+            }
+            self.cond.broadcast()
+            self.cond.unlock()
+            self.metaLock.lock(); self._hwAseActive = usedAse; self.metaLock.unlock()
+        }
+    }
+
+    func updateWindowBoundsIfChanged(_ newRect: CGRect) -> Bool {
+        let old = area
+        area = newRect
+        guard isWindowCapture, let st = stream, let cfg = streamCfg else { return false }
+        if abs(newRect.width - old.width) < 12 && abs(newRect.height - old.height) < 12 { return false }
+        let maxDim = 1280.0
+        let scale = min(1.0, maxDim / max(newRect.width, newRect.height))
+        let srcW = max(64, (Int((newRect.width * scale).rounded()) / 2) * 2)
+        let srcH = max(64, (Int((newRect.height * scale).rounded()) / 2) * 2)
+        if srcW == cfg.width && srcH == cfg.height { return false }
+        cfg.width = srcW
+        cfg.height = srcH
+        let sem = DispatchSemaphore(value: 0)
+        st.updateConfiguration(cfg) { _ in sem.signal() }
+        _ = sem.wait(timeout: .now() + 0.5)
+        return true
     }
 
     func start(windowQuery: String?, windowID: CGWindowID?, displayIndex: Int?) async throws {
@@ -837,6 +1077,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let win = content.windows.first(where: { $0.windowID == wid }) else {
                 throw NSError(domain: "FlashCUA", code: 1, userInfo: [NSLocalizedDescriptionKey: "Window ID \(wid) not found"])
             }
+            isWindowCapture = true
             area = win.frame
             targetPid = win.owningApplication?.processID
             targetLabel = "Window[\(win.windowID)] \(win.owningApplication?.applicationName ?? "?") — \"\(win.title ?? "")\" (\(Int(area.width))x\(Int(area.height)) at \(Int(area.minX)),\(Int(area.minY)))"
@@ -851,6 +1092,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let win = matches.first else {
                 throw NSError(domain: "FlashCUA", code: 2, userInfo: [NSLocalizedDescriptionKey: "No visible window matching '\(windowQuery!)' (use --list to inspect)"])
             }
+            isWindowCapture = true
             area = win.frame
             targetPid = win.owningApplication?.processID
             targetLabel = "Window[\(win.windowID)] \(win.owningApplication?.applicationName ?? "?") — \"\(win.title ?? "")\" (\(Int(area.width))x\(Int(area.height)) at \(Int(area.minX)),\(Int(area.minY)))"
@@ -860,6 +1102,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             guard !displays.isEmpty else {
                 throw NSError(domain: "FlashCUA", code: 3, userInfo: [NSLocalizedDescriptionKey: "No capturable displays found"])
             }
+            isWindowCapture = false
             // Default to Monitor #2 (index 1) when present unless --display is explicitly specified!
             let idx: Int
             if let di = displayIndex, di >= 0 && di < displays.count {
@@ -873,11 +1116,12 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             filter = SCContentFilter(display: disp, excludingWindows: [])
         }
 
-        // Preserve exact source aspect ratio in SCStream so macOS 14 emits ZERO black letterbox bars!
+        // Preserve exact source aspect ratio in SCStream so macOS emits ZERO black letterbox bars!
+        let curArea = area
         let maxDim = 1280.0
-        let scale = min(1.0, maxDim / max(area.width, area.height))
-        let srcW = max(64, (Int((area.width * scale).rounded()) / 2) * 2)
-        let srcH = max(64, (Int((area.height * scale).rounded()) / 2) * 2)
+        let scale = min(1.0, maxDim / max(curArea.width, curArea.height))
+        let srcW = max(64, (Int((curArea.width * scale).rounded()) / 2) * 2)
+        let srcH = max(64, (Int((curArea.height * scale).rounded()) / 2) * 2)
 
         let cfg = SCStreamConfiguration()
         cfg.width = srcW
@@ -887,9 +1131,11 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         cfg.queueDepth = 3
-        cfg.showsCursor = true
+        // Disable OS cursor compositing in --window mode so cursor flicker never invalidates Sparse-RLT/row-ckpts/histogram!
+        cfg.showsCursor = !isWindowCapture
         cfg.ignoreShadowsSingleWindow = true
         cfg.capturesAudio = false
+        streamCfg = cfg
 
         let st = SCStream(filter: filter, configuration: cfg, delegate: self)
         try st.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
@@ -897,9 +1143,20 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         try await st.startCapture()
     }
 
-    func stop() {
-        stream?.stopCapture { _ in }
-        stream = nil
+    func stopSync() {
+        if let st = stream {
+            let sem = DispatchSemaphore(value: 0)
+            st.stopCapture { _ in sem.signal() }
+            _ = sem.wait(timeout: .now() + 1.0)
+            stream = nil
+        }
+        q.sync {
+            self.lastPB = nil
+            if let ctx = self.msrCtx {
+                fcua_msr_destroy(ctx)
+                self.msrCtx = nil
+            }
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -910,56 +1167,32 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
               let pb = sampleBuffer.imageBuffer else { return }
 
         let ts = Clock.ms()
-        let srcW = CVPixelBufferGetWidth(pb)
-        let srcH = CVPixelBufferGetHeight(pb)
+        lastPB = pb
+        let r = convertPixelBuffer(pb, dstW: w, dstH: h,
+                                   outRGB: &scratchRGB, outBGRA: &scratchBGRA, outHist: &scratchHist)
 
+        // Swap finished frame into shared state under cond.lock() in <10 us!
         cond.lock()
-        var didHwMsr = false
-        if let ctx = msrCtx, let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
-            var rx = 0, ry = 0, rw = 0, rh = 0
-            if let rn = roiNorm {
-                rx = Int(Double(rn.x) / 999.0 * Double(srcW))
-                ry = Int(Double(rn.y) / 999.0 * Double(srcH))
-                rw = max(8, Int(Double(rn.w) / 999.0 * Double(srcW)))
-                rh = max(8, Int(Double(rn.h) / 999.0 * Double(srcH)))
-            }
-            var usedAse = false
-            let rc: Int32 = latestRGB.withUnsafeMutableBufferPointer { rgbBuf in
-                latestHist.withUnsafeMutableBufferPointer { histBuf in
-                    fcua_msr_scale_bgra_to_rgb_and_hist(
-                        ctx, surf, Int32(w), Int32(h),
-                        Int32(rx), Int32(ry), Int32(rw), Int32(rh),
-                        rgbBuf.baseAddress, histBuf.baseAddress, &usedAse
-                    )
-                }
-            }
-            if rc == 0 {
-                didHwMsr = true
-                hwAseActive = usedAse
-                hasHwHist = latestHist.contains(where: { $0 != 0 })
-            }
+        swap(&latestRGB, &scratchRGB)
+        if r.hasHist {
+            swap(&latestHist, &scratchHist)
         }
-        if !didHwMsr {
-            CVPixelBufferLockBaseAddress(pb, .readOnly)
-            if let base = CVPixelBufferGetBaseAddress(pb) {
-                let srcStride = CVPixelBufferGetBytesPerRow(pb)
-                scaledBGRA.withUnsafeMutableBufferPointer { dstB in
-                    var srcBuf = vImage_Buffer(data: base, height: vImagePixelCount(srcH), width: vImagePixelCount(srcW), rowBytes: srcStride)
-                    var dstBuf = vImage_Buffer(data: dstB.baseAddress!, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
-                    vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
-
-                    latestRGB.withUnsafeMutableBufferPointer { rgbBuf in
-                        var outRGB = vImage_Buffer(data: rgbBuf.baseAddress!, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 3)
-                        vImageConvert_BGRA8888toRGB888(&dstBuf, &outRGB, vImage_Flags(kvImageNoFlags))
-                    }
-                }
-            }
-            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-            hasHwHist = false
-        }
+        hasHwHist = r.hasHist
         frameSeq += 1
         frameTimeMs = ts
         cond.broadcast()
+        cond.unlock()
+        metaLock.lock(); _hwAseActive = r.usedAse; metaLock.unlock()
+    }
+
+    // Snapshot fresh pre-action baseline right BEFORE hands.perform() so waitForRepaint diffs strictly
+    // against pre-action pixels (NOT the stale pre-inference frame from 600-1200 ms ago!).
+    func markPreActionBaseline() {
+        cond.lock()
+        if frameSeq > 0 {
+            prevRGB = latestRGB
+            if hasHwHist { prevHist = latestHist }
+        }
         cond.unlock()
     }
 
@@ -986,9 +1219,9 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     // Change-triggered adaptive settle wakeup: uses Apple Silicon IosaColorManager 3x128-bin
-    // hardware ROI histogram L1 delta (0.1 us CPU, exact single-glyph sensitivity, 0% GPU!)
-    // with automatic pixel-diff fallback. When stabilize=true (Return/double!), waits for quiet window!
-    func waitForRepaint(after actionDoneMs: Double, maxWaitMs: Double, stabilize: Bool = false) -> (ms: Double, changed: Bool) {
+    // hardware ROI histogram L1 delta (0.1 us CPU, 0% GPU!) with automatic pixel-diff fallback.
+    // When stabilize=true (Return/double!), waits for quiet window!
+    func waitForRepaint(after actionDoneMs: Double, maxWaitMs: Double, stabilize: Bool = false, checkAbort: () -> Bool = { false }) -> (ms: Double, changed: Bool) {
         let t0 = Clock.ms()
         let firstBudget = stabilize ? max(maxWaitMs, 1100.0) : maxWaitMs
         let deadline = Date(timeIntervalSinceNow: firstBudget / 1000.0)
@@ -999,6 +1232,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         var lastHistSnap = prevHist
         let quietMs = 240.0
         while true {
+            if checkAbort() { break }
             if frameSeq > 0 && frameTimeMs >= actionDoneMs {
                 var frameChanged = false
                 if hasHwHist {
@@ -1007,8 +1241,8 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
                             fcua_msr_hist_l1_diff(a.baseAddress, b.baseAddress)
                         }
                     }
-                    // Exact hardware IosaColorManager L1 delta (0 noise on static regions; >=6 catches even subtle 1px border highlights!)
-                    if l1 >= 6 { frameChanged = true }
+                    // Hardware IosaColorManager L1 delta (>=24 filters 1px caret jitter while catching real button/glyph updates!)
+                    if l1 >= 24 { frameChanged = true }
                 } else if latestRGB.count == lastSnapshot.count {
                     var diffCount = 0
                     for i in stride(from: 0, to: latestRGB.count, by: 24) {
@@ -1029,13 +1263,13 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
                     break
                 }
             }
-            let waitUntil = stabilize ? min(deadline, Date(timeIntervalSinceNow: 0.08)) : deadline
+            let waitUntil = min(deadline, Date(timeIntervalSinceNow: 0.05))
             _ = cond.wait(until: waitUntil)
             if Date() >= deadline { break }
             if stabilize && sawChange && (Clock.ms() - lastChangeMs) >= quietMs { break }
         }
         cond.unlock()
-        if sawChange && !stabilize {
+        if sawChange && !stabilize && !checkAbort() {
             usleep(75_000) // Allow button-press release + state/display text update to finish painting
         }
         return (Clock.ms() - t0, sawChange)
@@ -1079,37 +1313,67 @@ final class DesktopEngineClient {
         proc.standardError = FileHandle.standardError
         try proc.run()
 
-        guard let line = readLineSync(), line.contains("\"ready\":true") else {
-            throw NSError(domain: "FlashCUA", code: 10, userInfo: [NSLocalizedDescriptionKey: "flashcua_engine failed to initialize"])
+        guard let line = readLineWithTimeout(timeoutSec: 60.0, checkAbort: { false }), line.contains("\"ready\":true") else {
+            stop()
+            throw NSError(domain: "FlashCUA", code: 10, userInfo: [NSLocalizedDescriptionKey: "flashcua_engine failed to initialize (or timed out)"])
         }
     }
 
-    private func readLineSync() -> String? {
-        let fh = outPipe.fileHandleForReading
+    private func readLineWithTimeout(timeoutSec: Double, checkAbort: () -> Bool) -> String? {
+        let fd = outPipe.fileHandleForReading.fileDescriptor
+        let deadline = Date(timeIntervalSinceNow: timeoutSec)
+        var tmp = [UInt8](repeating: 0, count: 4096)
         while true {
             if let nl = buf.firstIndex(of: 0x0A) {
                 let lineData = buf.prefix(upTo: nl)
                 buf.removeSubrange(buf.startIndex...nl)
                 return String(data: lineData, encoding: .utf8)
             }
-            let chunk = fh.availableData
-            if chunk.isEmpty { return nil }
-            buf.append(chunk)
+            if checkAbort() { return nil }
+            let remMs = Int32(max(1.0, min(100.0, deadline.timeIntervalSinceNow * 1000.0)))
+            if deadline.timeIntervalSinceNow <= 0 {
+                fputs("[flashcua_desktop] ERROR: engine IPC watchdog timeout (\(Int(timeoutSec))s)\n", stderr)
+                return nil
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pr = poll(&pfd, 1, remMs)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if pr == 0 { continue }
+            if (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = Darwin.read(fd, &tmp, tmp.count)
+                if n <= 0 { return nil }
+                buf.append(contentsOf: tmp.prefix(n))
+            } else if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                return nil
+            }
         }
     }
 
-    func infer(w: Int, h: Int, rgb: [UInt8], postNote: String? = nil, resetCache: Bool = false) -> [String: Any]? {
+    func infer(w: Int, h: Int, rgb: [UInt8], postNote: String? = nil, resetCache: Bool = false, frameThink: Int? = nil, checkAbort: () -> Bool = { false }) -> [String: Any]? {
         let noteBytes = postNote.map { Data($0.utf8) } ?? Data()
-        // flags bit 0 = reset temporal cache; bit 1 = fast post-image suffix note (0 ms Chunk-0 re-prefill!)
-        let flags: UInt32 = (resetCache ? 1 : 0) | 2
+        // flags bit 0 = reset temporal cache; bit 1 = fast post-image suffix note;
+        // bit 2 = override per-frame think_budget using bits 16..23 (0 = reflex, >0 = bounded micro-CoT)!
+        var flags: UInt32 = (resetCache ? 1 : 0) | 2
+        if let ft = frameThink {
+            let clamped = UInt32(min(255, max(0, ft)))
+            flags |= 4 | (clamped << 16)
+        }
         var hdr: [UInt32] = [0x46435541, UInt32(w), UInt32(h), flags, UInt32(noteBytes.count)]
         let fh = inPipe.fileHandleForWriting
-        fh.write(Data(bytes: &hdr, count: 20))
-        if !noteBytes.isEmpty { fh.write(noteBytes) }
-        rgb.withUnsafeBytes { raw in
-            fh.write(Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: raw.baseAddress!), count: raw.count, deallocator: .none))
+        do {
+            try fh.write(contentsOf: Data(bytes: &hdr, count: 20))
+            if !noteBytes.isEmpty { try fh.write(contentsOf: noteBytes) }
+            try rgb.withUnsafeBytes { raw in
+                try fh.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: raw.baseAddress!), count: raw.count, deallocator: .none))
+            }
+        } catch {
+            fputs("[flashcua_desktop] ERROR: engine pipe write failed: \(error)\n", stderr)
+            return nil
         }
-        guard let line = readLineSync(),
+        guard let line = readLineWithTimeout(timeoutSec: 30.0, checkAbort: checkAbort),
               let data = line.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
@@ -1118,9 +1382,11 @@ final class DesktopEngineClient {
     }
 
     func stop() {
-        inPipe.fileHandleForWriting.closeFile()
-        proc.terminate()
-        proc.waitUntilExit()
+        try? inPipe.fileHandleForWriting.close()
+        if proc.isRunning {
+            proc.terminate()
+            proc.waitUntilExit()
+        }
     }
 }
 
@@ -1164,7 +1430,9 @@ if hasFlag("help") || hasFlag("h") {
       --no-row-ckpt            Disable GPU-resident top-row KV/GDN checkpoints
       --mmproj-ane             Run vision encoder on H15 ANE MIL (Patch 0096 GGML_ANE_ASYNC_PIPE)
       --max-tok <N>            Max tokens per RIL command (default: 64)
-      --think <N>              Enable bounded micro-CoT budget (e.g. 96) for stateful multi-step tasks (default: 0 = reflex)
+      --think <N>              Enable bounded micro-CoT budget (e.g. 64) on every step (default: 0 = reflex)
+      --auto-think <N>         Reflex by default, auto-shift to bounded micro-CoT (N tok) on repeated/stuck steps
+      --plan <s1|s2|...>       Pipe-delimited stateful checklist injected & tracked across steps
       --no-draft               Disable DFlash2 speculative decoding
       --drafter <path>         Custom DFlash2 drafter GGUF
       --mmproj <path>          Custom mmproj GGUF
@@ -1217,16 +1485,25 @@ func computeAspectGrid(area: CGRect, targetTokens: Int) -> (Int, Int) {
     return (gw * 32, gh * 32)
 }
 let initialDims = explicitSize?.split(separator: "x").compactMap { Int($0) }
-var capW = (initialDims?.count == 2) ? initialDims![0] : (adaptiveRes ? 448 : 640)
-var capH = (initialDims?.count == 2) ? initialDims![1] : (adaptiveRes ? 256 : 384)
+func roundTo32(_ d: Int) -> Int { max(64, min(2048, ((d + 16) / 32) * 32)) }
+var capW = (initialDims?.count == 2) ? roundTo32(initialDims![0]) : (adaptiveRes ? 448 : 640)
+var capH = (initialDims?.count == 2) ? roundTo32(initialDims![1]) : (adaptiveRes ? 256 : 384)
 let windowQuery = opt("window")
-let windowID = opt("window-id").flatMap { UInt32($0) }
+let windowIDStr = opt("window-id")
+let windowID: UInt32? = {
+    guard let s = windowIDStr else { return nil }
+    guard let v = UInt32(s) else {
+        fputs("ERROR: invalid --window-id '\(s)' (must be a positive integer CGWindowID)\n", stderr)
+        exit(1)
+    }
+    return v
+}()
 let displayIndex = opt("display").flatMap { Int($0) }
 let dryRun = hasFlag("dry-run")
 let confirmEach = hasFlag("confirm")
 let runOnce = hasFlag("once")
 let jsonMode = hasFlag("json")
-let maxSteps = runOnce ? 1 : (Int(opt("max-steps") ?? "20") ?? 20)
+let maxSteps = runOnce ? 1 : max(1, Int(opt("max-steps") ?? "20") ?? 20)
 let stepDelayMs = Int(opt("step-delay-ms") ?? "250") ?? 250
 let fixedDelay = hasFlag("fixed-delay")
 let postToPidOnly = hasFlag("post-to-pid")
@@ -1244,13 +1521,19 @@ let enginePath = opt("engine") ?? defaultEnginePath
 let rltBudget = explicitRlt ?? (adaptiveRes ? "32" : "48")
 let maxTok = opt("max-tok") ?? "64"
 let thinkBudget = opt("think") ?? "0"
+let baseThinkInt = Int(thinkBudget) ?? 0
+let autoThinkBudget = Int(opt("auto-think") ?? "0") ?? 0
+let planSteps: [String] = (opt("plan") ?? "")
+    .split(separator: "|")
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .filter { !$0.isEmpty }
 let noDraft = hasFlag("no-draft")
 let useMmprojAne = hasFlag("mmproj-ane")
-let drafterPath = opt("drafter")
-let mmprojPath = opt("mmproj") ?? "/Volumes/External NVMe/Models/mmproj-Qwen4-35B-A3B-F16.gguf"
-let modelPath = opt("model")
+let drafterPath = opt("drafter") ?? ProcessInfo.processInfo.environment["FLASHCUA_DRAFTER"]
+let mmprojPath = opt("mmproj") ?? ProcessInfo.processInfo.environment["FLASHCUA_MMPROJ"] ?? "/Volumes/External NVMe/Models/mmproj-Qwen4-35B-A3B-F16.gguf"
+let modelPath = opt("model") ?? ProcessInfo.processInfo.environment["FLASHCUA_MODEL"]
 
-let thinkNote = (Int(thinkBudget) ?? 0) > 0 ? "\nKeep <think> to 1 brief sentence checking current State vs Done, then output «...»." : ""
+let thinkNote = (baseThinkInt > 0 || autoThinkBudget > 0) ? "\nWhen <think> is open, keep it to 1 brief sentence checking current State vs Done, then close </think> and output «...»." : ""
 let desktopSysPrompt = """
 macOS desktop agent. Output ONLY ONE RIL command in « » per screenshot. No prose.
 Coords X,Y in 0..999 (0,0 top-left, 999,999 bottom-right).
@@ -1259,6 +1542,7 @@ When UI["label"@(X,Y)] coordinates are listed, use those exact X,Y centers for m
 Act only on visible elements. NEVER call «done!» until EVERY step of the task is visibly complete on screen.\(thinkNote)
 """
 
+signal(SIGPIPE, SIG_IGN)
 let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "FlashCUA-Apple9 Desktop CUA")
 _ = activity
 
@@ -1266,17 +1550,35 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 MainActor.assumeIsolated { DesktopHands.readLayout() }
 
-// Global ESC emergency stop monitor (ignores our own synthetic events!)
+// Global + Local + HID-polled ESC emergency stop (works even under SecureEventInput!)
 let abortLock = NSLock()
 var abortedByUser = false
-func isAborted() -> Bool { abortLock.lock(); defer { abortLock.unlock() }; return abortedByUser }
 func triggerAbort() { abortLock.lock(); abortedByUser = true; abortLock.unlock() }
+func pollEsc() -> Bool {
+    abortLock.lock()
+    let already = abortedByUser
+    abortLock.unlock()
+    if already { return true }
+    if CGEventSource.keyState(.combinedSessionState, key: 53) {
+        fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC keyState detected)!\n", stderr)
+        triggerAbort()
+        return true
+    }
+    return false
+}
 
 NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { ev in
     if ev.keyCode == 53 && ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != DesktopHands.mark {
         fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC pressed)!\n", stderr)
         triggerAbort()
     }
+}
+NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+    if ev.keyCode == 53 && ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != DesktopHands.mark {
+        fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC pressed)!\n", stderr)
+        triggerAbort()
+    }
+    return ev
 }
 
 if !dryRun && !AXIsProcessTrusted() {
@@ -1337,7 +1639,26 @@ Thread.detachNewThread {
         }
     }
 
-    let hands = DesktopHands(area: { eyes.area }, targetPid: eyes.targetPid, postToPidOnly: postToPidOnly, dry: dryRun, keepPointer: keepPointer)
+    let hands = DesktopHands(area: { eyes.area }, targetPid: eyes.targetPid, postToPidOnly: postToPidOnly, dry: dryRun, keepPointer: keepPointer, checkAbort: pollEsc)
+
+    // Clean SIGINT/SIGTERM teardown so held modifiers / mouse buttons are NEVER left stuck in WindowServer!
+    signal(SIGINT, SIG_IGN)
+    signal(SIGTERM, SIG_IGN)
+    let sigQueue = DispatchQueue(label: "flashcua.signals")
+    let sigSources: [DispatchSourceSignal] = [SIGINT, SIGTERM].map { sig in
+        let src = DispatchSource.makeSignalSource(signal: sig, queue: sigQueue)
+        src.setEventHandler {
+            fputs("\n[flashcua_desktop] Signal \(sig) received — releasing modifiers & shutting down cleanly...\n", stderr)
+            triggerAbort()
+            hands.letGo()
+            eyes.stopSync()
+            client.stop()
+            exit(130)
+        }
+        src.resume()
+        return src
+    }
+    _ = sigSources
 
     // Activate target window app once at startup (when not dry-run / post-to-pid) so even the
     // very first click registers directly on macOS controls instead of being eaten by focus activation.
@@ -1369,18 +1690,25 @@ Thread.detachNewThread {
     var escalatedHiRes = false
     var lastRilNoChange = ""
     var repeatNoChangeCount = 0
+    var lastRawRil = ""
+    var repeatRawCount = 0
+    var planCursor = 0
+    var prevShortState = ""
+    var prevStateLine = ""
+    var lastActionDoneMs = 0.0
+    var needCacheReset = false
 
     usleep(120_000) // Let SCStream deliver initial clean frame
 
     for stepIdx in 1...maxSteps {
-        if isAborted() {
+        if pollEsc() {
             hands.letGo()
             finalStatus = "aborted"
             break
         }
 
-        let tCapStart = Clock.ms()
-        guard let frame = eyes.grabFrame(after: stepIdx == 1 ? 0 : tCapStart - 5.0) else {
+        // Pass lastActionDoneMs so already-settled static frames return in <0.1 ms instead of stalling 600 ms!
+        guard let frame = eyes.grabFrame(after: stepIdx == 1 ? 0.0 : lastActionDoneMs) else {
             fputs("[flashcua_desktop] ERROR: ScreenCaptureKit frame timeout\n", stderr)
             finalStatus = "capture_timeout"
             break
@@ -1394,29 +1722,70 @@ Thread.detachNewThread {
         }
 
         // Ultra-terse post-image action history + task-filtered live AXUIElement control map (<80 tok, 0 ms Chunk-0 re-prefill!)
-        // Place UI[...] -> Done:[semantic labels] -> State:[live readouts] right before Next: for max recency!
-        var axSnap = LiveAXGrounder.SnapshotResult(stateLine: "", uiLine: "", coordsToLabel: [])
+        // Place UI[...] -> Plan (if any) -> Steps (with observed state transitions!) -> State right before Next:!
+        var axSnap = LiveAXGrounder.SnapshotResult(stateLine: "", shortState: "", uiLine: "", liveFrame: nil, coordsToLabel: [])
         if useAxGround, let pid = eyes.targetPid {
-            axSnap = LiveAXGrounder.snapshot(pid: pid, area: eyes.area, taskHint: taskGoal)
+            axSnap = LiveAXGrounder.snapshot(pid: pid, area: eyes.area, taskHint: taskGoal, checkAbort: pollEsc)
+            if let lf = axSnap.liveFrame {
+                if eyes.updateWindowBoundsIfChanged(lf) { needCacheReset = true }
+            }
+            // Annotate previous step in history with its newly observed shortState transition!
+            if !history.isEmpty && !axSnap.shortState.isEmpty && axSnap.shortState != prevShortState {
+                history[history.count - 1] += "[->\(axSnap.shortState)]"
+            }
+            prevShortState = axSnap.shortState
+            prevStateLine = axSnap.stateLine
             if hasFlag("debug-ax") && !jsonMode {
                 print("           [AX] \(axSnap.stateLine) | \(axSnap.uiLine)")
             }
         }
         var postNote = ""
         if !axSnap.uiLine.isEmpty { postNote += "\n\(axSnap.uiLine)" }
+        if !planSteps.isEmpty {
+            let clampedIdx = min(planCursor, planSteps.count - 1)
+            let doneStr = planCursor > 0 ? "Completed \(planCursor)/\(planSteps.count). " : ""
+            postNote += "\nPlan hint: \(doneStr)Target step (\(clampedIdx + 1)/\(planSteps.count)): \(planSteps[clampedIdx]) (verify visually against State before advancing)."
+        }
         if !history.isEmpty {
-            postNote += "\nDone: \(history.suffix(8).joined(separator: " > "))"
-            if repeatNoChangeCount >= 2 {
-                postNote += "\nNote: previous action had NO effect on screen; re-check screenshot/UI coords and try a different action."
+            let numbered = history.suffix(8).enumerated().map { (i, item) in
+                let num = max(1, history.count - min(8, history.count) + i + 1)
+                return "\(num).\(item)"
+            }.joined(separator: " ")
+            postNote += "\nSteps: \(numbered)"
+            if repeatNoChangeCount >= 2 || repeatRawCount >= 2 {
+                postNote += "\nNote: previous action repeated/unchanged; check State and advance to the next step or adjust coords."
             }
         }
         if !axSnap.stateLine.isEmpty { postNote += "\n\(axSnap.stateLine)" }
         postNote += "\nNext:"
 
-        guard let res = client.infer(w: capW, h: capH, rgb: frame.rgb, postNote: postNote, resetCache: false),
+        // Two-Gear dynamic think selection: reflex (0) by default, auto-escalate to autoThinkBudget if stuck/repeating!
+        let stepThink: Int? = {
+            if baseThinkInt > 0 { return baseThinkInt }
+            if autoThinkBudget > 0 && (repeatNoChangeCount >= 2 || repeatRawCount >= 2) {
+                return autoThinkBudget
+            }
+            return autoThinkBudget > 0 ? 0 : nil
+        }()
+
+        let doReset = needCacheReset
+        needCacheReset = false
+        guard let res = client.infer(w: capW, h: capH, rgb: frame.rgb, postNote: postNote, resetCache: doReset, frameThink: stepThink, checkAbort: pollEsc),
               let ril = res["ril"] as? String else {
-            fputs("[flashcua_desktop] ERROR: inference failed\n", stderr)
-            finalStatus = "infer_error"
+            if pollEsc() {
+                hands.letGo()
+                finalStatus = "aborted"
+            } else {
+                fputs("[flashcua_desktop] ERROR: inference failed\n", stderr)
+                finalStatus = "infer_error"
+            }
+            break
+        }
+
+        // CRITICAL safety check: if ESC was pressed during inference, abort BEFORE executing anything!
+        if pollEsc() {
+            hands.letGo()
+            finalStatus = "aborted"
             break
         }
 
@@ -1431,9 +1800,8 @@ Thread.detachNewThread {
 
         var reader = RilReader()
         let parsed = reader.feed(ril[...])
-        let firstStep = parsed.first
-        let errMsg = firstStep.flatMap { DesktopHands.problem($0) }
-        let desc = firstStep.map { hands.describe($0) } ?? "UNPARSED"
+        let errMsg = parsed.compactMap { DesktopHands.problem($0) }.first
+        let desc = parsed.isEmpty ? "UNPARSED" : parsed.map { hands.describe($0) }.joined(separator: " > ")
 
         if jsonMode {
             let rec: [String: Any] = [
@@ -1464,40 +1832,15 @@ Thread.detachNewThread {
             history.append("\(ril)[ERR:\(errMsg)]")
             if adaptiveRes && !escalatedHiRes {
                 let (hiW, hiH) = computeAspectGrid(area: eyes.area, targetTokens: 240)
-                capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true
+                capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true; needCacheReset = true
                 if !jsonMode { print("           [↑] Adaptive zoom -> \(capW)x\(capH)") }
-                usleep(60_000)
             }
             continue
         }
 
-        guard let step = firstStep else {
+        if parsed.isEmpty {
             history.append("\(ril)[ERR:unparsed]")
             continue
-        }
-
-        // Check terminal / noop events
-        if case .event(let name, let args, _) = step {
-            if name == "done" {
-                hands.letGo()
-                finalStatus = "done"
-                finalMessage = args.first ?? ""
-                break
-            }
-            if name == "fail" {
-                hands.letGo()
-                finalStatus = "fail"
-                finalMessage = args.first ?? ""
-                break
-            }
-            if (name == "noop" || name == "wait") && adaptiveRes && !escalatedHiRes {
-                let (hiW, hiH) = computeAspectGrid(area: eyes.area, targetTokens: 240)
-                capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true
-                if !jsonMode { print("           [↑] Adaptive zoom -> \(capW)x\(capH) on \(name)") }
-                usleep(60_000)
-                history.append(ril)
-                continue
-            }
         }
 
         if confirmEach && !dryRun {
@@ -1510,52 +1853,118 @@ Thread.detachNewThread {
             }
         }
 
+        // Handle terminal / noop-zoom / multi-step > chains sequentially!
+        var hitTerminal = false
+        var didAdaptiveZoom = false
+        var executedAny = false
+        var needsStabilize = false
+        var allPassive = true
+
         if !dryRun {
-            hands.perform(step)
-            let tActDone = Clock.ms()
-            let needsStabilize: Bool = {
-                if case .event(let name, let args, _) = step {
-                    if name == "double" || name == "double_click" { return true }
-                    if name == "key" && args.contains(where: { $0.lowercased() == "return" || $0.lowercased() == "enter" }) { return true }
+            // Snapshot fresh pre-action visual baseline right BEFORE execution!
+            eyes.markPreActionBaseline()
+        }
+
+        for step in parsed {
+            if pollEsc() {
+                hands.letGo()
+                finalStatus = "aborted"
+                hitTerminal = true
+                break
+            }
+            if case .event(let name, let args, _) = step {
+                if name == "done" {
+                    hands.letGo()
+                    finalStatus = "done"
+                    finalMessage = args.first ?? ""
+                    hitTerminal = true
+                    break
                 }
-                return false
-            }()
+                if name == "fail" {
+                    hands.letGo()
+                    finalStatus = "fail"
+                    finalMessage = args.first ?? ""
+                    hitTerminal = true
+                    break
+                }
+                if (name == "noop" || name == "wait") && adaptiveRes && !escalatedHiRes {
+                    let (hiW, hiH) = computeAspectGrid(area: eyes.area, targetTokens: 240)
+                    capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true; needCacheReset = true
+                    if !jsonMode { print("           [↑] Adaptive zoom -> \(capW)x\(capH) on \(name)") }
+                    didAdaptiveZoom = true
+                    break
+                }
+                if name == "double" || name == "double_click" { needsStabilize = true }
+                if name == "key" && args.contains(where: { $0.lowercased() == "return" || $0.lowercased() == "enter" }) { needsStabilize = true }
+                if name != "noop" && name != "wait" && name != "move" && name != "pause" { allPassive = false }
+            } else {
+                allPassive = false
+            }
+
+            if !dryRun {
+                hands.perform(step)
+                executedAny = true
+                if parsed.count > 1 { usleep(35_000) }
+            }
+        }
+
+        if hitTerminal { break }
+        if didAdaptiveZoom {
+            history.append(ril)
+            continue
+        }
+
+        if !dryRun && executedAny {
+            let tActDone = Clock.ms()
+            lastActionDoneMs = tActDone
             var sawChange = true
             if fixedDelay {
                 usleep(UInt32(max(20, stepDelayMs) * 1000))
                 waitMsSum += Double(max(20, stepDelayMs))
             } else {
-                let res = eyes.waitForRepaint(after: tActDone, maxWaitMs: Double(max(50, stepDelayMs)), stabilize: needsStabilize)
+                let res = eyes.waitForRepaint(after: tActDone, maxWaitMs: Double(max(50, stepDelayMs)), stabilize: needsStabilize, checkAbort: pollEsc)
                 waitMsSum += res.ms
                 sawChange = res.changed
             }
-            let isPassive: Bool = {
-                if case .event(let name, _, _) = step { return name == "noop" || name == "wait" || name == "move" }
-                return false
-            }()
+
+            // Strictly match nearestLabel ONLY on 2-coord single-point verbs (never scroll/drag!)
             let histItem: String = {
-                if case .event(let name, let a, _) = step, a.count >= 2,
-                   let rx = Double(a[0]), let ry = Double(a[1]),
+                if parsed.count == 1, case .event(let name, let a, _) = parsed[0],
+                   ["click", "double", "double_click", "triple", "right", "middle"].contains(name),
+                   a.count == 2, let rx = Double(a[0]), let ry = Double(a[1]),
                    let lbl = LiveAXGrounder.nearestLabel(axSnap.coordsToLabel, rx: rx, ry: ry) {
                     return "\(name)(\"\(lbl)\")"
                 }
                 return ril
             }()
-            if !sawChange && !isPassive {
+
+            if ril == lastRawRil { repeatRawCount += 1 } else { lastRawRil = ril; repeatRawCount = 1 }
+
+            // Check post-action OS AX state delta for reliable --plan advancement!
+            var axStateChanged = false
+            if !planSteps.isEmpty && useAxGround, let pid = eyes.targetPid {
+                let postSnap = LiveAXGrounder.snapshot(pid: pid, area: eyes.area, taskHint: taskGoal, maxItems: 4, checkAbort: pollEsc)
+                axStateChanged = (postSnap.shortState != prevShortState) || (postSnap.stateLine != prevStateLine)
+            }
+
+            if !sawChange && !allPassive && !axStateChanged {
                 if ril == lastRilNoChange { repeatNoChangeCount += 1 }
                 else { lastRilNoChange = ril; repeatNoChangeCount = 1 }
                 // Only flag [NO_CHANGE] on repeated unchanged actions so subtle state clicks (like Calculator ×) aren't falsely flagged!
                 history.append(repeatNoChangeCount >= 2 ? "\(histItem)[NO_CHANGE]" : histItem)
                 if adaptiveRes && !escalatedHiRes && repeatNoChangeCount >= 2 {
                     let (hiW, hiH) = computeAspectGrid(area: eyes.area, targetTokens: 240)
-                    capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true
+                    capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true; needCacheReset = true
                     if !jsonMode { print("           [↑] Adaptive zoom -> \(capW)x\(capH) after repeated [NO_CHANGE]") }
-                    usleep(60_000)
                 }
             } else {
                 lastRilNoChange = ""
                 repeatNoChangeCount = 0
                 history.append(histItem)
+                // Only advance --plan cursor on non-passive, non-repeated actions with verified AX or visual state change!
+                if !planSteps.isEmpty && !allPassive && repeatRawCount == 1 && (axStateChanged || sawChange) && planCursor < planSteps.count - 1 {
+                    planCursor += 1
+                }
             }
         } else {
             history.append(ril)
@@ -1577,7 +1986,7 @@ Thread.detachNewThread {
         }
     }
 
-    eyes.stop()
+    eyes.stopSync()
     client.stop()
     exit(finalStatus == "done" || (dryRun && stepsRun > 0) ? 0 : 2)
 }

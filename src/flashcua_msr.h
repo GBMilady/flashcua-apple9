@@ -19,7 +19,8 @@ fcua_msr_ctx * fcua_msr_create(void);
 void           fcua_msr_destroy(fcua_msr_ctx * ctx);
 
 // Hardware scale srcSurface (32BGRA) -> RGB24 out_rgb (dst_w * dst_h * 3) AND compute
-// hardware 3x128-bin IosaColorManager histogram on exact ROI (roi_w/roi_h <= 0 => full frame).
+// hardware 3x128-bin IosaColorManager histogram on exact post-scaler output ROI
+// (roi_x/y/w/h in dst_w x dst_h coordinates; roi_w/roi_h <= 0 => full dst_w x dst_h frame).
 //   - Automatically engages MSR_ASE_CORE DirectionalScalingEnable (0.0 LSB anti-ringing!) on upscale.
 //   - out_hist384 (optional, 384 uint32s = 3x128 bins) receives hardware pixel counts (exact to 1 px!).
 //   - Returns: 0 on success (with *out_used_ase set true if DirectionalScalingEnable was active),

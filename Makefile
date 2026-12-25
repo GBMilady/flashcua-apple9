@@ -21,6 +21,7 @@ bin/flashcua_msr.o: src/flashcua_msr.mm src/flashcua_msr.h | bin
 	$(CXX) -O3 -std=c++17 -ObjC++ -fobjc-arc -Wall -Wextra -c $< -o $@
 
 metallib: bin
+	@test -e "$(METALLIB)" || { echo "ERROR: METALLIB not found at $(METALLIB)" >&2; exit 1; }
 	@ln -sfn "$(METALLIB)" bin/default.metallib
 
 engine: bin/flashcua_engine
