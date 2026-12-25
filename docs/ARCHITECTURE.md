@@ -77,11 +77,13 @@ CGEvent mouse/keyboard dispatch (postToPid for sandboxed target, HID for live de
 
 ---
 
-## Future Zero-Copy Silicon Roadmap (Probes 55–68)
+## Future Zero-Copy Silicon Roadmap (Probes 55–73)
 
 - **In-Process Zero-Copy `MSR17 ↔ G15S` Metal ViT Path:** Eliminate the `'FCUA'` CPU RGB24 pipe by binding adaptive lossless-first compressed `IOSurface` targets (`-BGA` `0.77×` / `-RhA` `0.76×` RAM — `MaxDiff = 0.00` bit-exact lossless on UI/desktop tiles!) directly as `MTLTexture` on `G15S`, synchronized via zero-CPU hardware `MTLSharedEvent` (`SharedEventSrcRef`/`Wait`/`Signal`, `0.04 ms` overhead).
 - **0%-GPU HDR10 / EDR Display Normalization:** For HDR/EDR captures (`'L10r'`/`'RGhA'`), pass `HDREnable = @YES` + `HDRProcessing.framework` MSR TLV (`394.7 FPS` 1080p @ `+31–98 mW` MSR) to normalize HDR desktop pixels to SDR before ViT encoding without touching the GPU.
 - **Programmable `MSR_ASE_CORE` Peaking & Outbound Register Stats (Probe 63):** Drive `ASEProcessing.framework` `CommApi in_type=4` (`988`-byte 5-chunk `MSRHcu` TLV `'fram'..'fraq'`, `160–171 FPS` 1080p→4K NV12) for tunable small-font edge peaking and hardware register stats readback (`getOutboundASEStatsFromRegisters`) when operating natively on `ScreenCaptureKit` `NV12` (`420v`) frames.
+- **0%-GPU Non-AX OCR Grounding Fallback (`TextRecognition` / `Vision`, Probe 69):** When `LiveAXGrounder` encounters sparse-AX surfaces (Electron/canvas/WebGL/remote-desktop/games), fuse zero-GPU OCR boxes into `UI[...]` — either stock `Vision` Rev 3 fast mode (`27.67 ms` / `36.14 FPS` 1080p, `0` `AGXG15S`, `0` `H11ANEIn`, CPU+`MSR17`) or `TextRecognition.framework` `CRImageReaderTrackingSession` (`34.46 ms` / `29.02 FPS`, `5.7×` faster than full OCR, `9/10` dark-terminal accuracy in accurate mode, `0` blank-screen false positives).
+- **Sub-2 ms `H15` ANE Saliency Prior & `162.8 FPS` HW JPEG Telemetry (Probes 70–71):** `MediaAnalysis.framework` `VCPImageSaliencyAnalyzer` (`1.56 ms` / `639.9 FPS` quiet-die on `H15` ANE + `MSR17`, `0` GPU) can supply sub-2 ms attention ROIs for adaptive foveation, while `CMPhotoCompressionSession` (`AppleJPEGHalV8` `jpeg0`, `6.14 ms` 4K NV12, `5.40×` faster than CPU `ImageIO`, `0%` GPU) accelerates eval/debug frame dumps.
 - **Zero-Dep Perceptual Diff & Zero-Capture Telemetry (Probes 59, 61, 67):** Use stock macOS `AppleJPEGXL.framework`'s native `JxlButteraugli` C API for perceptual settle/regression scoring in evals, alongside unprivileged `24.0 MHz` `PMGR` duty-cycle counters (`DEV130` ANE, `DEV144` MSR, `DEV155` `MSR_ASE_CORE`) and live `DCP` `[display stats]` (`frame_count`, `apl_sum`) for near-zero-milliwatt idle wake gating.
 
 ---
