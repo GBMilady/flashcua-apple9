@@ -1054,10 +1054,28 @@ final class LiveAXGrounder {
         let uiLine: String           // Task-filtered clickable UI["label"@(X,Y) ...]
         let liveFrame: CGRect?       // Current AXWindow frame so eyes.area stays synced on window move/resize
         let coordsToLabel: [LabelTarget]
+        let hasTaskMatch: Bool
+    }
+
+    static func extractTaskTerms(_ taskHint: String) -> Set<String> {
+        let stopWords: Set<String> = ["the", "and", "for", "with", "that", "this", "from", "into", "then", "once", "until", "click", "double", "type", "press", "using", "output", "call", "wait", "your", "when", "what", "visible", "screen", "window", "button", "buttons", "field", "input", "area", "scroll", "down", "inside", "named", "exact", "show", "shown", "page", "command"]
+        let rawWords = taskHint.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+        var taskTerms: Set<String> = Set(rawWords.filter { $0.count >= 2 && !stopWords.contains($0) })
+        for ch in taskHint {
+            if ch.isNumber { taskTerms.insert(String(ch)) }
+        }
+        if taskHint.contains("*") || taskHint.contains("×") || taskHint.lowercased().contains("multiply") {
+            taskTerms.formUnion(["multiply", "×", "x", "times"])
+        }
+        if taskHint.contains("+") || taskHint.lowercased().contains("add") { taskTerms.formUnion(["add", "+"]) }
+        if taskHint.contains("-") || taskHint.lowercased().contains("subtract") { taskTerms.formUnion(["subtract", "-", "−"]) }
+        if taskHint.contains("/") || taskHint.contains("÷") || taskHint.lowercased().contains("divide") { taskTerms.formUnion(["divide", "÷"]) }
+        if taskHint.contains("=") || taskHint.lowercased().contains("equal") { taskTerms.formUnion(["equals", "="]) }
+        return taskTerms
     }
 
     static func snapshot(pid: pid_t, area: CGRect, zoomRect: CGRect? = nil, taskHint: String = "", maxItems: Int = 18, checkAbort: () -> Bool = { false }) -> SnapshotResult {
-        let empty = SnapshotResult(stateLine: "", shortState: "", uiLine: "", liveFrame: nil, coordsToLabel: [])
+        let empty = SnapshotResult(stateLine: "", shortState: "", uiLine: "", liveFrame: nil, coordsToLabel: [], hasTaskMatch: false)
         guard AXIsProcessTrusted(), area.width > 10, area.height > 10 else { return empty }
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.20) // Never block worker thread on a hung app!
@@ -1083,23 +1101,11 @@ final class LiveAXGrounder {
         let effArea = zoomRect ?? (bestRect ?? area)
 
         // Tokenize task keywords for relevance scoring (keeps AX suffix compact <80 tokens!)
-        let stopWords: Set<String> = ["the", "and", "for", "with", "that", "this", "from", "into", "then", "once", "until", "click", "double", "type", "press", "using", "output", "call", "wait", "your", "when", "what", "visible", "screen", "window", "button", "buttons", "field", "input", "area", "scroll", "down", "inside", "named", "exact", "show", "shown", "page", "command"]
-        let rawWords = taskHint.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
-        var taskTerms: Set<String> = Set(rawWords.filter { $0.count >= 2 && !stopWords.contains($0) })
-        for ch in taskHint {
-            if ch.isNumber { taskTerms.insert(String(ch)) }
-        }
-        if taskHint.contains("*") || taskHint.contains("×") || taskHint.lowercased().contains("multiply") {
-            taskTerms.formUnion(["multiply", "×", "x", "times"])
-        }
-        if taskHint.contains("+") || taskHint.lowercased().contains("add") { taskTerms.formUnion(["add", "+"]) }
-        if taskHint.contains("-") || taskHint.lowercased().contains("subtract") { taskTerms.formUnion(["subtract", "-", "−"]) }
-        if taskHint.contains("/") || taskHint.contains("÷") || taskHint.lowercased().contains("divide") { taskTerms.formUnion(["divide", "÷"]) }
-        if taskHint.contains("=") || taskHint.lowercased().contains("equal") { taskTerms.formUnion(["equals", "="]) }
+        let taskTerms = extractTaskTerms(taskHint)
 
         let winTitle = str(bestWin, kAXTitleAttribute)
         var readouts: [String] = []
-        struct Cand { let score: Int; let order: Int; let entry: String; let target: LabelTarget }
+        struct Cand { let score: Int; let matchedTask: Bool; let order: Int; let entry: String; let target: LabelTarget }
         var cands: [Cand] = []
         var seen: Set<String> = []
         var visited = 0
@@ -1216,14 +1222,15 @@ final class LiveAXGrounder {
                         if !seen.contains(entry) {
                             seen.insert(entry)
                             var score = 1 + itemBonus // Keep visible controls & open menus/sheets discoverable!
+                            var matchedTask = false
                             for term in taskTerms {
-                                if low == term { score += 12 }
-                                else if term.count >= 2 && low.contains(term) { score += 6 }
+                                if low == term { score += 12; matchedTask = true }
+                                else if term.count >= 2 && low.contains(term) { score += 6; matchedTask = true }
                             }
                             if role == "AXSearchField" || role == "AXTextField" || role == "AXTextArea" { score += 3 }
                             if isFinderIcon || role == "AXRow" || role == "AXOutlineRow" { score += 2 }
                             let tgt = LabelTarget(x: nx, y: ny, rect: nRect, label: clipped)
-                            cands.append(Cand(score: score, order: cands.count, entry: entry, target: tgt))
+                            cands.append(Cand(score: score, matchedTask: matchedTask, order: cands.count, entry: entry, target: tgt))
                         }
                     }
                 }
@@ -1266,7 +1273,8 @@ final class LiveAXGrounder {
             shortState: shortState,
             uiLine: uiLine,
             liveFrame: bestRect,
-            coordsToLabel: topCands.map { $0.target }
+            coordsToLabel: topCands.map { $0.target },
+            hasTaskMatch: topCands.contains(where: { $0.matchedTask })
         )
     }
 
@@ -1306,6 +1314,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     private var latestHist = [UInt32](repeating: 0, count: 384)
     private var prevHist   = [UInt32](repeating: 0, count: 384)
     private var lastPB: CVPixelBuffer?
+    private var latestPB: CVPixelBuffer? // Zero-copy ARC ref to full-res native SCK buffer for 0%-GPU OCR fallback!
     private var hasHwHist = false
     private(set) var hwMsrActive = false
     private var _hwAseActive = false
@@ -1437,6 +1446,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             self.cond.lock()
             self.latestRGB = self.scratchRGB
             self.prevRGB = self.scratchRGB
+            self.latestPB = pb
             self.latestHist = self.scratchHist
             self.prevHist = self.scratchHist
             self.hasHwHist = r.hasHist
@@ -1468,6 +1478,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             if rescaledOk {
                 self.latestRGB = self.scratchRGB
                 self.prevRGB = self.scratchRGB
+                self.latestPB = self.lastPB
                 self.latestHist = self.scratchHist
                 self.prevHist = self.scratchHist
                 self.hasHwHist = histOk
@@ -1617,6 +1628,9 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         q.sync {
             self.lastPB = nil
+            self.cond.lock()
+            self.latestPB = nil
+            self.cond.unlock()
             if let ctx = self.msrCtx {
                 fcua_msr_destroy(ctx)
                 self.msrCtx = nil
@@ -1639,6 +1653,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         // Swap finished frame into shared state under cond.lock() in <10 us!
         cond.lock()
         swap(&latestRGB, &scratchRGB)
+        latestPB = pb
         if r.hasHist {
             swap(&latestHist, &scratchHist)
         }
@@ -1661,7 +1676,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         cond.unlock()
     }
 
-    func grabFrame(after minTimeMs: Double, timeoutMs: Double = 600.0) -> (rgb: [UInt8], capMs: Double)? {
+    func grabFrame(after minTimeMs: Double, timeoutMs: Double = 600.0) -> (rgb: [UInt8], pb: CVPixelBuffer?, capMs: Double, seq: Int)? {
         let deadline = Date(timeIntervalSinceNow: timeoutMs / 1000.0)
         cond.lock()
         defer { cond.unlock() }
@@ -1670,7 +1685,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
                 let out = latestRGB
                 prevRGB = out
                 if hasHwHist { prevHist = latestHist }
-                return (out, max(0.0, frameTimeMs - minTimeMs))
+                return (out, latestPB, max(0.0, frameTimeMs - minTimeMs), frameSeq)
             }
             if !cond.wait(until: deadline) { break }
         }
@@ -1678,7 +1693,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             let out = latestRGB
             prevRGB = out
             if hasHwHist { prevHist = latestHist }
-            return (out, max(0.0, Clock.ms() - minTimeMs))
+            return (out, latestPB, max(0.0, Clock.ms() - minTimeMs), frameSeq)
         }
         return nil
     }
@@ -1929,6 +1944,8 @@ if hasFlag("help") || hasFlag("h") {
       --adaptive-res           Start at fast ~112-token aspect-matched grid and auto-zoom to ~240 tokens on noop/retry
       --rlt <K>                Active-cell Sparse-RLT budget (default: auto ~20% of grid; 0 = dense)
       --no-ax                  Disable live AXUIElement hybrid control grounding (default: ON for --window)
+      --ocr <mode>             Zero-GPU OCR fallback mode: auto (default), always, accurate (H15 ANE), off
+      --no-ocr                 Disable zero-GPU OCR fallback completely
       --no-msr                 Disable Apple Silicon MSR_ASE_CORE (0x09b) hardware scaler & ROI histogram
       --roi <X,Y,W,H>          Normalized 0..999 ROI for hardware IosaColorManager change histogram
       --no-row-ckpt            Disable GPU-resident top-row KV/GDN checkpoints
@@ -2013,6 +2030,7 @@ let keepPointer = hasFlag("no-keep-pointer") ? false : (hasFlag("keep-pointer") 
 let saveFramesDir = opt("save-frames")
 
 let useAxGround = !hasFlag("no-ax") && (windowQuery != nil || windowID != nil)
+let ocrMode: OcrMode = hasFlag("no-ocr") ? .off : OcrMode.parse(opt("ocr"))
 let useHwMsr = !hasFlag("no-msr")
 let roiSpec: (x: Int, y: Int, w: Int, h: Int)? = opt("roi").flatMap { s in
     let p = s.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
@@ -2186,7 +2204,7 @@ Thread.detachNewThread {
     if !jsonMode {
         print("FlashCUA-Apple9 Live Desktop CUA")
         print("  Target  : \(eyes.targetLabel)")
-        print("  Input   : \(capW)x\(capH) | RLT=\(rltBudget) | AX=\(useAxGround ? "ON" : "OFF") | MSR_HW=\(eyes.hwMsrActive ? "ON" : "OFF") | Mode=\(hands.backgroundMode ? "BG-VIRTUAL" : "FG-HID") | Orb=\(showCursor ? "ON" : "OFF") | max_steps=\(maxSteps) | dry_run=\(dryRun)")
+        print("  Input   : \(capW)x\(capH) | RLT=\(rltBudget) | AX=\(useAxGround ? "ON" : "OFF") | OCR=\(ocrMode.rawValue.uppercased()) | MSR_HW=\(eyes.hwMsrActive ? "ON" : "OFF") | Mode=\(hands.backgroundMode ? "BG-VIRTUAL" : "FG-HID") | Orb=\(showCursor ? "ON" : "OFF") | max_steps=\(maxSteps) | dry_run=\(dryRun)")
         print("  Task    : \(taskGoal)")
         print("  Safety  : Press \(AbortGuard.requireModifierChord ? "Ctrl+Opt+ESC" : "ESC") anytime for immediate emergency stop")
     }
@@ -2195,6 +2213,7 @@ Thread.detachNewThread {
         try? FileManager.default.createDirectory(atPath: saveFramesDir, withIntermediateDirectories: true)
     }
 
+    let ocrGrounder = LiveOCRGrounder()
     var history: [String] = []
     var totalMsSum = 0.0
     var waitMsSum = 0.0
@@ -2237,23 +2256,54 @@ Thread.detachNewThread {
 
         // Ultra-terse post-image action history + task-filtered live AXUIElement control map (<80 tok, 0 ms Chunk-0 re-prefill!)
         // Place UI[...] -> Plan (if any) -> Steps (with observed state transitions!) -> State right before Next:!
-        var axSnap = LiveAXGrounder.SnapshotResult(stateLine: "", shortState: "", uiLine: "", liveFrame: nil, coordsToLabel: [])
+        var axSnap = LiveAXGrounder.SnapshotResult(stateLine: "", shortState: "", uiLine: "", liveFrame: nil, coordsToLabel: [], hasTaskMatch: false)
         let activeZoomCG: CGRect? = eyes.zoomNormRect != nil ? eyes.activeCaptureCGRect() : nil
         if useAxGround, let pid = eyes.targetPid {
             axSnap = LiveAXGrounder.snapshot(pid: pid, area: eyes.area, zoomRect: activeZoomCG, taskHint: taskGoal, checkAbort: AbortGuard.pollEsc)
             if let lf = axSnap.liveFrame {
                 if eyes.updateWindowBoundsIfChanged(lf) { needCacheReset = true }
             }
-            // Annotate previous step in history with its newly observed shortState transition!
-            if !history.isEmpty && !axSnap.shortState.isEmpty && axSnap.shortState != prevShortState {
-                history[history.count - 1] += "[->\(axSnap.shortState)]"
-            }
-            prevShortState = axSnap.shortState
-            prevStateLine = axSnap.stateLine
             if debugAx && !jsonMode {
                 print("           [AX] \(axSnap.stateLine) | \(axSnap.uiLine)")
             }
         }
+        // Probe 69 Zero-GPU OCR fallback: triggers automatically on sparse-AX / canvas / Electron / --display /
+        // foveated zoom / stalled steps (0 AGXG15S GPU calls, 0 H11ANEIn ANE calls in fast mode!)
+        let shouldRunOcr: Bool = {
+            switch ocrMode {
+            case .off: return false
+            case .always, .accurate: return true
+            case .auto:
+                return !useAxGround
+                    || axSnap.coordsToLabel.count < 4
+                    || (!axSnap.hasTaskMatch && axSnap.coordsToLabel.count < 10)
+                    || eyes.zoomNormRect != nil
+                    || repeatNoChangeCount >= 1
+                    || repeatRawCount >= 1
+            }
+        }()
+        if shouldRunOcr, let pb = frame.pb {
+            let ocrRes = ocrGrounder.scan(
+                pixelBuffer: pb,
+                frameSeq: frame.seq,
+                zoomNormRect: eyes.zoomNormRect,
+                accurate: ocrMode == .accurate,
+                autoEscalateOnEmpty: eyes.zoomNormRect != nil
+            )
+            let fused = LiveOCRGrounder.fuse(ax: axSnap, ocr: ocrRes, taskHint: taskGoal)
+            axSnap = fused.snapshot
+            if debugAx && !jsonMode {
+                let tag = ocrRes.usedAccurate ? "ANE-ACC" : "CPU-FAST"
+                let cacheTag = ocrRes.fromCache ? " cached" : ""
+                print(String(format: "           [OCR:%@%@] +%d fused (%d raw, %.1f ms) | %@", tag, cacheTag, fused.addedCount, ocrRes.items.count, ocrRes.elapsedMs, axSnap.uiLine))
+            }
+        }
+        // Annotate previous step in history with its newly observed shortState transition (AX or OCR!)
+        if !history.isEmpty && !axSnap.shortState.isEmpty && axSnap.shortState != prevShortState {
+            history[history.count - 1] += "[->\(axSnap.shortState)]"
+        }
+        if !axSnap.shortState.isEmpty { prevShortState = axSnap.shortState }
+        if !axSnap.stateLine.isEmpty { prevStateLine = axSnap.stateLine }
         var postNote = ""
         if let z = eyes.zoomNormRect {
             postNote += "\nZoom: active on (\(Int(z.minX)),\(Int(z.minY)))-(\(Int(z.maxX)),\(Int(z.maxY))) via MSR_ASE_CORE; coords 0..999 map inside zoomed view (call «unzoom!» to return)."

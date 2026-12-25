@@ -49,7 +49,7 @@ CGEvent mouse/keyboard dispatch (postToPid for sandboxed target, HID for live de
 
 ---
 
-## Eight Architectural Laws Discovered on Apple Silicon
+## Nine Architectural Laws Discovered on Apple Silicon
 
 1. **Hybrid GDN + QSA Token-Count Invariance Law:**
    30 of 40 layers in Qwen4-35B-A3B are recurrent Gated Delta Net (GDN) layers with no 2D M-RoPE—they infer spatial row/column structure from sequential token count. Dropping visual tokens before the LLM collapses grounding to 0% (snapping to `1/3` and `1/2`). Running Sparse ViT on `K` active cells and splicing into a full-grid `embd_cache` preserves 100% GDN token count and delivers **~2–3 px** grounding precision while cutting ViT cost by **3×–6.4×**.
@@ -75,15 +75,17 @@ CGEvent mouse/keyboard dispatch (postToPid for sandboxed target, HID for live de
 8. **Post-Scaler `IosaColorManager` ROI Coordinates & Zero-Ringing `MSR_ASE_CORE` Foveation (Probes 52 & Patch 0105):**
    `IosaColorManager`'s `HistogramOffsetX/Y/Width/Height` (`HistogramBinMode = @1`, `uint32_t hbuf[4096]`, 3×128 bins at `hbuf[1..384]`) operate in **post-scaler output (`dst_w × dst_h`) coordinates**, not `src_w × src_h`. On foveated `«zoom!X1,Y1,X2,Y2»` crops (`>= 32×32` source), `DirectionalScalingEnable = @YES` engages `MSR_ASE_CORE` (`0x09b`) to eliminate polyphase sinc's `15.0` LSB ringing halo down to `0.0` LSB undershoot/overshoot.
 
+9. **Zero-GPU Non-AX Optical Grounding via `VNRecognizeTextRequest` Rev 3 Fast + `H15` ANE Escalation (Probe 69 — LIVE in `src/flashcua_ocr.swift`):**
+   Ring-0 DTrace FBT proved `VNRecognizeTextRequest` Revision 3 (`.fast`, `usesLanguageCorrection = false`) emits **exact `0` `AGXG15S` GPU calls and `0` `H11ANEIn` ANE calls** (pure CPU + `MSR17`), scanning a `1280×720` dark canvas UI in **`6.91 ms`** (`4.57 ms` on foveated `regionOfInterest`, `5.45 ms` / `0` false positives on blank screen) with per-button substring bounding boxes (`VNRecognizedText.boundingBox(for:)`). `LiveOCRGrounder` triggers automatically (`--ocr auto`, `0.0 ms` overhead when AX is already rich) on sparse-AX surfaces (Electron/WebGL/canvas/games/`--display`), foveated `«zoom!...»`, or stalled steps, fusing deduplicated OCR targets straight into `LiveAXGrounder`'s `UI[...]` map and `State: ocr="..."` readout.
+
 ---
 
-## Future Zero-Copy Silicon Roadmap (Probes 55–73)
+## Future Zero-Copy Silicon Roadmap (Probes 55–76)
 
 - **In-Process Zero-Copy `MSR17 ↔ G15S` Metal ViT Path:** Eliminate the `'FCUA'` CPU RGB24 pipe by binding adaptive lossless-first compressed `IOSurface` targets (`-BGA` `0.77×` / `-RhA` `0.76×` RAM — `MaxDiff = 0.00` bit-exact lossless on UI/desktop tiles!) directly as `MTLTexture` on `G15S`, synchronized via zero-CPU hardware `MTLSharedEvent` (`SharedEventSrcRef`/`Wait`/`Signal`, `0.04 ms` overhead).
 - **0%-GPU HDR10 / EDR Display Normalization:** For HDR/EDR captures (`'L10r'`/`'RGhA'`), pass `HDREnable = @YES` + `HDRProcessing.framework` MSR TLV (`394.7 FPS` 1080p @ `+31–98 mW` MSR) to normalize HDR desktop pixels to SDR before ViT encoding without touching the GPU.
 - **Programmable `MSR_ASE_CORE` Peaking & Outbound Register Stats (Probe 63):** Drive `ASEProcessing.framework` `CommApi in_type=4` (`988`-byte 5-chunk `MSRHcu` TLV `'fram'..'fraq'`, `160–171 FPS` 1080p→4K NV12) for tunable small-font edge peaking and hardware register stats readback (`getOutboundASEStatsFromRegisters`) when operating natively on `ScreenCaptureKit` `NV12` (`420v`) frames.
-- **0%-GPU Non-AX OCR Grounding Fallback (`TextRecognition` / `Vision`, Probe 69):** When `LiveAXGrounder` encounters sparse-AX surfaces (Electron/canvas/WebGL/remote-desktop/games), fuse zero-GPU OCR boxes into `UI[...]` — either stock `Vision` Rev 3 fast mode (`27.67 ms` / `36.14 FPS` 1080p, `0` `AGXG15S`, `0` `H11ANEIn`, CPU+`MSR17`) or `TextRecognition.framework` `CRImageReaderTrackingSession` (`34.46 ms` / `29.02 FPS`, `5.7×` faster than full OCR, `9/10` dark-terminal accuracy in accurate mode, `0` blank-screen false positives).
-- **Sub-2 ms `H15` ANE Saliency Prior & `162.8 FPS` HW JPEG Telemetry (Probes 70–71):** `MediaAnalysis.framework` `VCPImageSaliencyAnalyzer` (`1.56 ms` / `639.9 FPS` quiet-die on `H15` ANE + `MSR17`, `0` GPU) can supply sub-2 ms attention ROIs for adaptive foveation, while `CMPhotoCompressionSession` (`AppleJPEGHalV8` `jpeg0`, `6.14 ms` 4K NV12, `5.40×` faster than CPU `ImageIO`, `0%` GPU) accelerates eval/debug frame dumps.
+- **Sub-2 ms `H15` ANE Saliency, Dual-Engine `370.6 FPS` HW JPEG & `2.48 TFLOPS` `BNNSGraph` (Probes 70, 71, 74, 75):** `MediaAnalysis.framework` `VCPImageSaliencyAnalyzer` (`1.56 ms` / `639.9 FPS` quiet-die on `H15` ANE + `MSR17`, `0` GPU) supplies sub-2 ms attention ROIs; multi-threaded `CMPhotoCompressionSession` (`jpeg0 + jpeg1`, `370.64 FPS` / `2.70 ms` 4K NV12, `QualityControllerType = @3`, `12.3×` faster than `ImageIO`, `0%` GPU) accelerates frame recording/streaming; and pre-shipped `libBNNS.dylib` `BNNSGraph` (`2.48 TFLOPS` FP16 AMX, `0` GPU / `0` ANE) enables zero-GPU local sidecar ML filters.
 - **Zero-Dep Perceptual Diff & Zero-Capture Telemetry (Probes 59, 61, 67):** Use stock macOS `AppleJPEGXL.framework`'s native `JxlButteraugli` C API for perceptual settle/regression scoring in evals, alongside unprivileged `24.0 MHz` `PMGR` duty-cycle counters (`DEV130` ANE, `DEV144` MSR, `DEV155` `MSR_ASE_CORE`) and live `DCP` `[display stats]` (`frame_count`, `apl_sum`) for near-zero-milliwatt idle wake gating.
 
 ---
