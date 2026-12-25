@@ -203,15 +203,8 @@ final class FairyCursorOverlay {
             )
             container.addSublayer(core)
 
-            let pulse = CABasicAnimation(keyPath: "transform.scale")
-            pulse.fromValue = 0.92
-            pulse.toValue = 1.14
-            pulse.duration = 1.35
-            pulse.autoreverses = true
-            pulse.repeatCount = .infinity
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            aura.add(pulse, forKey: "fairyPulse")
-
+            // Keep orb crisp & static when idle (0% WindowServer G15S Metal preemption during VLM inference!);
+            // timer & stardust emitter wake dynamically ONLY during active glides/clicks/drags!
             root.addSublayer(container)
 
             self.window = win
@@ -239,14 +232,13 @@ final class FairyCursorOverlay {
             CATransaction.commit()
 
             win.orderFrontRegardless()
-            self.startRenderLoop()
         }
     }
 
-    private func startRenderLoop() {
-        displayTimer?.cancel()
+    private func wakeRenderLoop() {
+        guard enabled, displayTimer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now(), repeating: .milliseconds(16)) // 60 Hz smooth trail & glide
+        t.schedule(deadline: .now(), repeating: .milliseconds(16)) // 60 Hz strictly while animating
         t.setEventHandler { [weak self] in
             self?.tick()
         }
@@ -254,8 +246,16 @@ final class FairyCursorOverlay {
         displayTimer = t
     }
 
+    private func sleepRenderLoop() {
+        displayTimer?.cancel()
+        displayTimer = nil
+    }
+
     private func tick() {
-        guard enabled, let orb = orbContainer, let emitter = emitterLayer else { return }
+        guard enabled, let orb = orbContainer, let emitter = emitterLayer else {
+            sleepRenderLoop()
+            return
+        }
         let now = CACurrentMediaTime()
         var moving = false
         if animDuration > 0 && now < animStartTime + animDuration {
@@ -277,20 +277,20 @@ final class FairyCursorOverlay {
             trailPoints.append((currentLocalPt, now))
         }
 
-        // Prune trail points older than 0.38 s for a sleek fading comet tail
-        let cutoff = now - 0.38
+        // Prune trail points older than 0.34 s for a sleek fading comet tail
+        let cutoff = now - 0.34
         while let first = trailPoints.first, first.t < cutoff {
             trailPoints.removeFirst()
         }
-        if trailPoints.count > 28 {
-            trailPoints.removeFirst(trailPoints.count - 28)
+        if trailPoints.count > 26 {
+            trailPoints.removeFirst(trailPoints.count - 26)
         }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         orb.position = currentLocalPt
         emitter.emitterPosition = currentLocalPt
-        emitter.birthRate = moving ? 1.0 : 0.14
+        emitter.birthRate = moving ? 1.0 : 0.0
 
         if trailPoints.count >= 2 {
             let path = CGMutablePath()
@@ -300,7 +300,7 @@ final class FairyCursorOverlay {
             }
             trailLayer?.path = path
             trailGlowLayer?.path = path
-            let freshness = Float(min(1.0, max(0.0, (trailPoints.last!.t - cutoff) / 0.38)))
+            let freshness = Float(min(1.0, max(0.0, (trailPoints.last!.t - cutoff) / 0.34)))
             trailLayer?.opacity = freshness
             trailGlowLayer?.opacity = freshness * 0.85
         } else {
@@ -308,6 +308,12 @@ final class FairyCursorOverlay {
             trailGlowLayer?.path = nil
         }
         CATransaction.commit()
+
+        // Sleep the 60 Hz timer as soon as glide + trail finish -> 0% GPU preemption during VLM inference!
+        if !moving && trailPoints.count < 2 {
+            trailPoints.removeAll()
+            sleepRenderLoop()
+        }
     }
 
     func moveTo(_ cgPoint: CGPoint, duration: Double = 0.16) {
@@ -319,6 +325,7 @@ final class FairyCursorOverlay {
             self.animStartTime = CACurrentMediaTime()
             self.animDuration = max(0.02, duration)
             self.hasPosition = true
+            self.wakeRenderLoop()
         }
     }
 
@@ -331,6 +338,7 @@ final class FairyCursorOverlay {
             self.animStartTime = CACurrentMediaTime()
             self.animDuration = 0.11
             self.hasPosition = true
+            self.wakeRenderLoop()
 
             let ringColor: CGColor = {
                 switch style {
@@ -413,6 +421,7 @@ final class FairyCursorOverlay {
             self.animEndPt = self.cgPointToLocal(p1)
             self.animStartTime = CACurrentMediaTime()
             self.animDuration = 0.26
+            self.wakeRenderLoop()
         }
     }
 

@@ -207,6 +207,83 @@ final class DesktopHands {
     private var mouseHeld = false
     private var lastHitEl: AXUIElement? = nil
     private(set) var lastActionHitSummary: String = ""
+    private(set) var lastActionStatusTag: String = ""
+    private(set) var lastActionConfirmedByAX: Bool = false
+    private static let interceptorBin: String? = {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var candidates = ["\(home)/.local/bin/interceptor", "/usr/local/bin/interceptor", "/opt/homebrew/bin/interceptor"]
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                candidates.append("\(dir)/interceptor")
+            }
+        }
+        for p in candidates where FileManager.default.isExecutableFile(atPath: p) { return p }
+        return nil
+    }()
+
+    // Sends synthetic AppKit-defined app-activation/deactivation strictly to targetPid via postToPid
+    // so unfocused AppKit windows (e.g. TextEdit Cmd+A/Cmd+B) route responder-chain actions cleanly
+    // WITHOUT changing macOS WindowServer's frontmost app or moving the user's real cursor!
+    private func withBackgroundAppFocus(_ body: () -> Void) {
+        guard backgroundMode, let pid = targetPid else {
+            body()
+            return
+        }
+        let wid = Int(targetWindowID() ?? 0)
+        if let act = NSEvent.otherEvent(
+            with: .appKitDefined, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: wid,
+            context: nil, subtype: 1, data1: 0, data2: 0
+        )?.cgEvent {
+            act.postToPid(pid)
+            gap(15)
+        }
+        body()
+        gap(20)
+        if let deact = NSEvent.otherEvent(
+            with: .appKitDefined, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: wid,
+            context: nil, subtype: 2, data1: 0, data2: 0
+        )?.cgEvent {
+            deact.postToPid(pid)
+        }
+    }
+
+    private func backgroundDoubleClickViaInterceptor(at pt: CGPoint, pid: pid_t, wid: CGWindowID?) -> Bool {
+        guard let bin = DesktopHands.interceptorBin else { return false }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        var args = ["macos", "click", "\(Int(pt.x.rounded())),\(Int(pt.y.rounded()))", "--double", "--pid", "\(pid)"]
+        if let wid { args += ["--window", "\(wid)"] }
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    private func backgroundKeysViaInterceptor(_ chord: String, pid: pid_t, wid: CGWindowID?) -> Bool {
+        guard let bin = DesktopHands.interceptorBin else { return false }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        var args = ["macos", "keys", chord, "--pid", "\(pid)"]
+        if let wid { args += ["--window", "\(wid)"] }
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
 
     init(area: @escaping () -> CGRect,
          activeRect: (() -> CGRect)? = nil,
@@ -298,6 +375,8 @@ final class DesktopHands {
 
     func perform(_ s: RilStep) {
         lastActionHitSummary = ""
+        lastActionStatusTag = ""
+        lastActionConfirmedByAX = false
         if dry {
             // Still animate Fairy Orb preview in --dry-run so user can visually inspect Nei-chan's aim!
             if showCursor, case .event(let name, let a, _) = s, let p = mappedPoint(a, 0) {
@@ -401,39 +480,58 @@ final class DesktopHands {
         }
 
         // Closed-loop AX hit-test at exact target coordinates; in backgroundMode, press native AX buttons/
-        // checkboxes/menu-items directly via AXPress (zero focus steal, zero hardware cursor interference!).
+        // checkboxes/menu-items via AXPress AND open Finder folders/rows via AXOpen (0 focus steal, 0 cursor steal!).
         if let pid = targetPid {
             let preHit = LiveAXGrounder.hitTest(pid: pid, point: at)
             if let hit = preHit {
                 lastHitEl = hit.element
-                lastActionHitSummary = hit.shortSummary
-                if backgroundMode && b == .left && n == 1 && f.isEmpty {
-                    let axPressRoles: Set<String> = [
-                        "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem",
-                        "AXTab", "AXDisclosureTriangle", "AXLink"
-                    ]
-                    if axPressRoles.contains(hit.role) && hit.actions.contains(kAXPressAction) {
-                        if AXUIElementPerformAction(hit.element, kAXPressAction as CFString) == .success {
+                lastActionHitSummary = hit.label.isEmpty ? hit.role : hit.label
+                if backgroundMode && b == .left && f.isEmpty {
+                    if n == 1 {
+                        let axPressRoles: Set<String> = [
+                            "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem",
+                            "AXTab", "AXDisclosureTriangle", "AXLink"
+                        ]
+                        if axPressRoles.contains(hit.role) && hit.actions.contains(kAXPressAction) {
+                            if AXUIElementPerformAction(hit.element, kAXPressAction as CFString) == .success {
+                                lastActionConfirmedByAX = true
+                                lastActionStatusTag = "PRESSED_OK"
+                                return
+                            }
+                        }
+                        // For text inputs in background mode, focus the AX element directly and confirm ready-to-type!
+                        if ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(hit.role) {
+                            AXUIElementSetAttributeValue(hit.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                            lastActionConfirmedByAX = true
+                            lastActionStatusTag = "FOCUSED_READY_TO_TYPE"
+                        }
+                    } else if n >= 2 {
+                        // For background double-click (e.g. Finder folders), try strict AXOpen (never AXConfirm no-op!),
+                        // then optional background-first Interceptor bridge if installed, else native postToPid!
+                        if LiveAXGrounder.performOpenAction(startingAt: hit.element) {
+                            lastActionConfirmedByAX = true
+                            lastActionStatusTag = "OPENED_OK"
                             return
                         }
-                    }
-                    // For text inputs in background mode, also focus the AX element directly before window-stamped click
-                    if ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(hit.role) {
-                        AXUIElementSetAttributeValue(hit.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                        if n == 2 && backgroundDoubleClickViaInterceptor(at: at, pid: pid, wid: targetWindowID()) {
+                            return
+                        }
                     }
                 }
             }
         }
 
-        warpIfNeeded(at)
-        mouse(.mouseMoved, .left, 0, f)
-        gap(10)
-        for k in 1...n {
-            if checkAbort() { return }
-            mouse(d, b, Int64(k), f)
-            gap(12)
-            mouse(u, b, Int64(k), f)
-            if k < n { gap(35) }
+        withBackgroundAppFocus {
+            warpIfNeeded(at)
+            mouse(.mouseMoved, .left, 0, f)
+            gap(10)
+            for k in 1...n {
+                if checkAbort() { return }
+                mouse(d, b, Int64(k), f)
+                gap(12)
+                mouse(u, b, Int64(k), f)
+                if k < n { gap(35) }
+            }
         }
     }
 
@@ -519,23 +617,25 @@ final class DesktopHands {
                 return
             }
         }
-        for (idx, line) in t.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            if checkAbort() { return }
-            if idx > 0 { tap(CGKeyCode(kVK_Return), []) }
-            var u = Array(line.utf16)[...]
-            while !u.isEmpty {
+        withBackgroundAppFocus {
+            for (idx, line) in t.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
                 if checkAbort() { return }
-                var n = min(20, u.count)
-                if n < u.count, UTF16.isLeadSurrogate(u[u.startIndex + n - 1]) { n -= 1 }
-                let chunk = Array(u.prefix(n))
-                u = u.dropFirst(n)
-                for down in [true, false] {
-                    let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down)
-                    e?.flags = []
-                    if down { e?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk) }
-                    post(e)
+                if idx > 0 { tap(CGKeyCode(kVK_Return), []) }
+                var u = Array(line.utf16)[...]
+                while !u.isEmpty {
+                    if checkAbort() { return }
+                    var n = min(20, u.count)
+                    if n < u.count, UTF16.isLeadSurrogate(u[u.startIndex + n - 1]) { n -= 1 }
+                    let chunk = Array(u.prefix(n))
+                    u = u.dropFirst(n)
+                    for down in [true, false] {
+                        let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down)
+                        e?.flags = []
+                        if down { e?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk) }
+                        post(e)
+                    }
+                    gap(2)
                 }
-                gap(2)
             }
         }
     }
@@ -636,25 +736,31 @@ final class DesktopHands {
         let f = flags(k).union(heldFlags)
         let hasShortcutMod = !f.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
         let plain = k.filter { DesktopHands.modifiers[$0.lowercased()] == nil }
-        for x in plain {
-            // In zero-interference background mode, dispatch ⌘ shortcuts directly through the target app's
-            // AXMenuBar (AXMenuItemCmdChar + AXMenuItemCmdModifiers -> AXPress) so Edit->Select All /
-            // Format->Bold / Copy / Paste / Undo execute cleanly on Monitor #2 with ZERO focus steal!
-            if backgroundMode, let pid = targetPid, f.contains(.maskCommand), x.count == 1 {
-                if LiveAXGrounder.invokeMenuShortcut(pid: pid, keyChar: x, flags: f) {
-                    continue
-                }
+        // In background mode, route ⌘ shortcuts cleanly via Interceptor's background window-key delivery when installed
+        // (zero WindowServer focus steal, full AppKit responder-chain support for Cmd+A/Cmd+B/etc.!), else native postToPid.
+        if backgroundMode, let pid = targetPid, f.contains(.maskCommand), plain.count == 1, plain[0].count == 1 {
+            var parts: [String] = ["Meta"]
+            if f.contains(.maskControl)   { parts.append("Control") }
+            if f.contains(.maskAlternate) { parts.append("Alt") }
+            if f.contains(.maskShift)     { parts.append("Shift") }
+            parts.append(plain[0].uppercased())
+            if backgroundKeysViaInterceptor(parts.joined(separator: "+"), pid: pid, wid: targetWindowID()) {
+                return
             }
-            if let c = DesktopHands.codes[x.lowercased()] {
-                tap(c, f)
-            } else if hasShortcutMod && x.count == 1 && (x.first?.isLetter ?? false),
-                      let (c, _) = DesktopHands.character(x.lowercased()) {
-                // Never silently inject .maskShift for capitalized shortcuts like key!cmd+A / key!cmd+B!
-                tap(c, f)
-            } else if let (c, shift) = DesktopHands.character(x) {
-                tap(c, shift ? f.union(.maskShift) : f)
-            } else {
-                typeUnicode(x)
+        }
+        withBackgroundAppFocus {
+            for x in plain {
+                if let c = DesktopHands.codes[x.lowercased()] {
+                    tap(c, f)
+                } else if hasShortcutMod && x.count == 1 && (x.first?.isLetter ?? false),
+                          let (c, _) = DesktopHands.character(x.lowercased()) {
+                    // Never silently inject .maskShift for capitalized shortcuts like key!cmd+A / key!cmd+B!
+                    tap(c, f)
+                } else if let (c, shift) = DesktopHands.character(x) {
+                    tap(c, shift ? f.union(.maskShift) : f)
+                } else {
+                    typeUnicode(x)
+                }
             }
         }
     }
@@ -819,6 +925,25 @@ final class LiveAXGrounder {
         return HitInfo(element: el, role: role, label: label, value: String(valStr.prefix(32)), focused: focused, actions: actions)
     }
 
+    static func performOpenAction(startingAt startEl: AXUIElement) -> Bool {
+        var cur: AXUIElement? = startEl
+        for _ in 0..<3 {
+            guard let el = cur else { break }
+            var actArr: CFArray?
+            if AXUIElementCopyActionNames(el, &actArr) == .success, let list = actArr as? [String] {
+                if list.contains("AXOpen") {
+                    if AXUIElementPerformAction(el, "AXOpen" as CFString) == .success { return true }
+                }
+            }
+            if let p = attr(el, kAXParentAttribute) {
+                cur = (p as! AXUIElement)
+            } else {
+                break
+            }
+        }
+        return false
+    }
+
     static func insertTextViaAX(pid: pid_t, fallbackEl: AXUIElement?, text: String) -> Bool {
         guard AXIsProcessTrusted(), !text.contains("\n") else { return false }
         let appEl = AXUIElementCreateApplication(pid)
@@ -838,10 +963,21 @@ final class LiveAXGrounder {
         if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
             return true
         }
+        // Fallback for unfocused empty AXTextArea (e.g. TextEdit): write kAXValueAttribute directly + place caret at end!
+        let curVal = (attr(el, kAXValueAttribute) as? String) ?? ""
+        if curVal.isEmpty {
+            if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
+                var endRng = CFRange(location: (text as NSString).length, length: 0)
+                if let rv = AXValueCreate(.cfRange, &endRng) {
+                    AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, rv)
+                }
+                return true
+            }
+        }
         return false
     }
 
-    static func invokeMenuShortcut(pid: pid_t, keyChar: String, flags: CGEventFlags) -> Bool {
+    static func invokeMenuShortcut(pid: pid_t, keyChar: String, flags: CGEventFlags, fallbackEl: AXUIElement? = nil) -> Bool {
         guard AXIsProcessTrusted(), flags.contains(.maskCommand), keyChar.count == 1 else { return false }
         let wantChar = keyChar.uppercased()
         var wantMod = 0
@@ -851,6 +987,26 @@ final class LiveAXGrounder {
 
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.20)
+
+        // For Cmd+A (Select All) in background AppKit text areas, also explicitly select the full range via AX!
+        if wantChar == "A" && wantMod == 0 {
+            let textEl: AXUIElement? = (attr(appEl, kAXFocusedUIElementAttribute) as! AXUIElement?) ?? fallbackEl
+            if let el = textEl {
+                let role = str(el, kAXRoleAttribute)
+                if ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(role) {
+                    let curVal = (attr(el, kAXValueAttribute) as? String) ?? ""
+                    let len = (curVal as NSString).length
+                    if len > 0 {
+                        var allRng = CFRange(location: 0, length: len)
+                        if let rv = AXValueCreate(.cfRange, &allRng),
+                           AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, rv) == .success {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+
         guard let mb = attr(appEl, kAXMenuBarAttribute) else { return false }
         let menuBar = (mb as! AXUIElement)
 
@@ -903,7 +1059,7 @@ final class LiveAXGrounder {
         AXUIElementSetMessagingTimeout(appEl, 0.20) // Never block worker thread on a hung app!
         guard let wins = attr(appEl, kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty else { return empty }
 
-        // Match exact AXWindow closest to captured SCWindow rect
+        // Match exact AXWindow closest to captured SCWindow rect (only adopt liveFrame if truly the same window!)
         var bestWin = wins[0]
         var bestDist = Double.greatestFiniteMagnitude
         var bestRect: CGRect? = nil
@@ -913,7 +1069,7 @@ final class LiveAXGrounder {
                 if d < bestDist {
                     bestDist = d
                     bestWin = w
-                    if s.width >= 80 && s.height >= 80 {
+                    if s.width >= 80 && s.height >= 80 && d < 120.0 {
                         bestRect = CGRect(origin: p, size: s)
                     }
                 }
@@ -1700,6 +1856,7 @@ final class DesktopEngineClient {
 enum AbortGuard {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var aborted = false
+    nonisolated(unsafe) static var requireModifierChord = false // In --background parallel mode, require Ctrl+Opt+ESC so user's plain ESC on Monitor #1 never aborts Nei-chan!
     static func trigger() {
         lock.lock(); aborted = true; lock.unlock()
     }
@@ -1709,9 +1866,12 @@ enum AbortGuard {
         lock.unlock()
         if already { return true }
         if CGEventSource.keyState(.combinedSessionState, key: 53) {
-            fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC keyState detected)!\n", stderr)
-            trigger()
-            return true
+            if !requireModifierChord ||
+               (CGEventSource.keyState(.combinedSessionState, key: 59) && CGEventSource.keyState(.combinedSessionState, key: 58)) {
+                fputs("\n[flashcua_desktop] EMERGENCY STOP (\(requireModifierChord ? "Ctrl+Opt+ESC" : "ESC") detected)!\n", stderr)
+                trigger()
+                return true
+            }
         }
         return false
     }
@@ -1889,16 +2049,27 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 MainActor.assumeIsolated { DesktopHands.readLayout() }
 
-// Global + Local + HID-polled ESC emergency stop (works even under SecureEventInput!)
+let debugAx = hasFlag("debug-ax")
+AbortGuard.requireModifierChord = backgroundMode
+
+// Global + Local + HID-polled emergency stop (Ctrl+Opt+ESC in parallel --background mode; plain ESC in --foreground!)
+func isKillEvent(_ ev: NSEvent) -> Bool {
+    guard ev.keyCode == 53,
+          ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != DesktopHands.mark else { return false }
+    if AbortGuard.requireModifierChord {
+        return ev.modifierFlags.contains([.control, .option])
+    }
+    return true
+}
 NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { ev in
-    if ev.keyCode == 53 && ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != DesktopHands.mark {
-        fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC pressed)!\n", stderr)
+    if isKillEvent(ev) {
+        fputs("\n[flashcua_desktop] EMERGENCY STOP (\(AbortGuard.requireModifierChord ? "Ctrl+Opt+ESC" : "ESC") pressed)!\n", stderr)
         AbortGuard.trigger()
     }
 }
 NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
-    if ev.keyCode == 53 && ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != DesktopHands.mark {
-        fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC pressed)!\n", stderr)
+    if isKillEvent(ev) {
+        fputs("\n[flashcua_desktop] EMERGENCY STOP (\(AbortGuard.requireModifierChord ? "Ctrl+Opt+ESC" : "ESC") pressed)!\n", stderr)
         AbortGuard.trigger()
     }
     return ev
@@ -2011,7 +2182,7 @@ Thread.detachNewThread {
         print("  Target  : \(eyes.targetLabel)")
         print("  Input   : \(capW)x\(capH) | RLT=\(rltBudget) | AX=\(useAxGround ? "ON" : "OFF") | MSR_HW=\(eyes.hwMsrActive ? "ON" : "OFF") | Mode=\(hands.backgroundMode ? "BG-VIRTUAL" : "FG-HID") | Orb=\(showCursor ? "ON" : "OFF") | max_steps=\(maxSteps) | dry_run=\(dryRun)")
         print("  Task    : \(taskGoal)")
-        print("  Safety  : Press ESC anytime for immediate emergency stop")
+        print("  Safety  : Press \(AbortGuard.requireModifierChord ? "Ctrl+Opt+ESC" : "ESC") anytime for immediate emergency stop")
     }
 
     if let saveFramesDir {
@@ -2073,7 +2244,7 @@ Thread.detachNewThread {
             }
             prevShortState = axSnap.shortState
             prevStateLine = axSnap.stateLine
-            if hasFlag("debug-ax") && !jsonMode {
+            if debugAx && !jsonMode {
                 print("           [AX] \(axSnap.stateLine) | \(axSnap.uiLine)")
             }
         }
@@ -2314,26 +2485,22 @@ Thread.detachNewThread {
                 if showCursor { FairyCursorOverlay.shared.showZoomBox(nil) }
             }
 
-            // Closed-loop OS AX hit verification: prefer actual AXUIElementCopyElementAtPosition hit summary
-            // + real post-action value/focus delta over approximate nearestLabel heuristics!
+            // Closed-loop OS AX hit verification: ALWAYS preserve exact valid RIL syntax («click!X,Y») in Steps:
+            // so the model NEVER mimics invalid syntax like «click!AXButton:"2"», and append verified OS tags!
             let histItem: String = {
+                var tags: [String] = []
+                if !hands.lastActionHitSummary.isEmpty {
+                    tags.append("hit:\"\(hands.lastActionHitSummary)\"")
+                }
+                if !hands.lastActionStatusTag.isEmpty {
+                    tags.append(hands.lastActionStatusTag)
+                }
                 if let pv = lastPointVerb, let pid = eyes.targetPid {
-                    let preSummary = hands.lastActionHitSummary
-                    let postHit = LiveAXGrounder.hitTest(pid: pid, point: pv.pt)
-                    if !preSummary.isEmpty {
-                        if let post = postHit, !post.shortSummary.isEmpty, post.shortSummary != preSummary {
-                            return "\(pv.name)(\(preSummary)->\(post.shortSummary))"
-                        }
-                        return "\(pv.name)(\(preSummary))"
+                    if let post = LiveAXGrounder.hitTest(pid: pid, point: pv.pt), !post.value.isEmpty && post.value.count <= 20 && post.value != hands.lastActionHitSummary {
+                        tags.append("val=\(post.value)")
                     }
                 }
-                if parsed.count == 1, case .event(let name, let a, _) = parsed[0],
-                   ["click", "double", "double_click", "triple", "right", "middle"].contains(name),
-                   a.count == 2, let rx = Double(a[0]), let ry = Double(a[1]),
-                   let lbl = LiveAXGrounder.nearestLabel(axSnap.coordsToLabel, rx: rx, ry: ry) {
-                    return "\(name)(\"\(lbl)\")"
-                }
-                return ril
+                return tags.isEmpty ? ril : "\(ril)[\(tags.joined(separator: ","))]"
             }()
 
             if ril == lastRawRil { repeatRawCount += 1 } else { lastRawRil = ril; repeatRawCount = 1 }
@@ -2345,7 +2512,7 @@ Thread.detachNewThread {
                 axStateChanged = (postSnap.shortState != prevShortState) || (postSnap.stateLine != prevStateLine)
             }
 
-            if !sawChange && !allPassive && !axStateChanged {
+            if !sawChange && !allPassive && !axStateChanged && !hands.lastActionConfirmedByAX {
                 if ril == lastRilNoChange { repeatNoChangeCount += 1 }
                 else { lastRilNoChange = ril; repeatNoChangeCount = 1 }
                 // Only flag [NO_CHANGE] on repeated unchanged actions so subtle state clicks (like Calculator ×) aren't falsely flagged!

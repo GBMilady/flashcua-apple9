@@ -18,7 +18,7 @@ final class SandboxController: NSObject, NSWindowDelegate {
     let statusLabel: NSTextField
     let bannerBox: NSBox
 
-    override init() {
+    init(background: Bool) {
         let screens = NSScreen.screens
         guard let fallbackScreen = screens.first else {
             fputs("[sandbox] ERROR: no screens available\n", stderr)
@@ -35,13 +35,26 @@ final class SandboxController: NSObject, NSWindowDelegate {
             height: h
         )
 
-        window = NSWindow(
-            contentRect: CGRect(x: 0, y: 0, width: w, height: h),
-            styleMask: [.titled, .closable, .miniaturizable],
-            backing: .buffered,
-            defer: false,
-            screen: targetScreen
-        )
+        if background {
+            let panel = NSPanel(
+                contentRect: CGRect(x: 0, y: 0, width: w, height: h),
+                styleMask: [.titled, .closable, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false,
+                screen: targetScreen
+            )
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.hidesOnDeactivate = false
+            window = panel
+        } else {
+            window = NSWindow(
+                contentRect: CGRect(x: 0, y: 0, width: w, height: h),
+                styleMask: [.titled, .closable, .miniaturizable],
+                backing: .buffered,
+                defer: false,
+                screen: targetScreen
+            )
+        }
         window.setFrameOrigin(rect.origin)
         window.title = "FlashCUA Desktop Sandbox"
         window.level = .normal
@@ -149,6 +162,6 @@ setvbuf(stdout, nil, _IOLBF, 0)
 let app = NSApplication.shared
 let bgMode = CommandLine.arguments.contains("--background")
 app.setActivationPolicy(bgMode ? .accessory : .regular)
-let ctrl = SandboxController()
+let ctrl = SandboxController(background: bgMode)
 ctrl.show(background: bgMode)
 app.run()
