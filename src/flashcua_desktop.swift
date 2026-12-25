@@ -1301,6 +1301,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     private var streamCfg: SCStreamConfiguration?
     private var isWindowCapture = false
     private var pidInclusiveCapture = false
+    private var hdrCapture = false
     private var displayOrigin: CGPoint = .zero
     private var displaySize: CGSize = .zero
     private let q = DispatchQueue(label: "flashcua.desktop.eyes", qos: .userInteractive)
@@ -1352,9 +1353,10 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         )
     }
 
-    init(w: Int, h: Int, enableMsr: Bool = true) {
+    init(w: Int, h: Int, enableMsr: Bool = true, hdrCapture: Bool = false) {
         self.w = w
         self.h = h
+        self.hdrCapture = hdrCapture
         self.scratchBGRA = [UInt8](repeating: 0, count: w * h * 4)
         self.scratchRGB = [UInt8](repeating: 0, count: w * h * 3)
         self.latestRGB = [UInt8](repeating: 0, count: w * h * 3)
@@ -1603,8 +1605,14 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             cfg.sourceRect = clampedSourceRect(for: curArea)
         }
         cfg.scalesToFit = true
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.colorSpaceName = CGColorSpace.sRGB
+        if hdrCapture {
+            // Probe 57 HDR/EDR capture: 64RGBAHalf extendedLinearDisplayP3 -> 0%-GPU IosaColorManagerMSR16 HDR->SDR!
+            cfg.pixelFormat = kCVPixelFormatType_64RGBAHalf
+            cfg.colorSpaceName = CGColorSpace.extendedLinearDisplayP3
+        } else {
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.colorSpaceName = CGColorSpace.sRGB
+        }
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         cfg.queueDepth = 3
         // Disable OS cursor compositing in --window mode so cursor flicker never invalidates Sparse-RLT/row-ckpts/histogram!
@@ -1946,6 +1954,9 @@ if hasFlag("help") || hasFlag("h") {
       --no-ax                  Disable live AXUIElement hybrid control grounding (default: ON for --window)
       --ocr <mode>             Zero-GPU OCR fallback mode: auto (default), always, accurate (H15 ANE), off
       --no-ocr                 Disable zero-GPU OCR fallback completely
+      --saliency <mode>        Probe 71 H15 ANE saliency zoom hint: auto (default), always, off (0% GPU)
+      --no-saliency            Disable H15 ANE visual saliency hints
+      --hdr                    Probe 57 0%-GPU HDR10/EDR -> SDR capture & IosaColorManagerMSR16 tone-mapping
       --no-msr                 Disable Apple Silicon MSR_ASE_CORE (0x09b) hardware scaler & ROI histogram
       --roi <X,Y,W,H>          Normalized 0..999 ROI for hardware IosaColorManager change histogram
       --no-row-ckpt            Disable GPU-resident top-row KV/GDN checkpoints
@@ -1958,7 +1969,8 @@ if hasFlag("help") || hasFlag("h") {
       --drafter <path>         Custom DFlash2 drafter GGUF
       --mmproj <path>          Custom mmproj GGUF
       --model <path>           Custom target model GGUF
-      --save-frames <dir>      Save each captured frame as PPM for inspection
+      --save-frames <dir>      Record step frames (0%-GPU HW JPEG by default!) + trajectory.jsonl
+      --save-format <jpg|ppm>  Frame recording format for --save-frames (default: jpg via AppleJPEGHalV8)
     """)
     exit(0)
 }
@@ -2028,9 +2040,12 @@ let showCursor = !hasFlag("no-cursor")
 let stickyZoom = hasFlag("sticky-zoom")
 let keepPointer = hasFlag("no-keep-pointer") ? false : (hasFlag("keep-pointer") || (!backgroundMode && isWindowTarget))
 let saveFramesDir = opt("save-frames")
+let saveFormat = (opt("save-format") ?? "jpg").lowercased()
 
 let useAxGround = !hasFlag("no-ax") && (windowQuery != nil || windowID != nil)
 let ocrMode: OcrMode = hasFlag("no-ocr") ? .off : OcrMode.parse(opt("ocr"))
+let saliencyMode: String = hasFlag("no-saliency") ? "off" : (opt("saliency") ?? "auto").lowercased()
+let hdrMode = hasFlag("hdr")
 let useHwMsr = !hasFlag("no-msr")
 let roiSpec: (x: Int, y: Int, w: Int, h: Int)? = opt("roi").flatMap { s in
     let p = s.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
@@ -2120,7 +2135,7 @@ if noDraft { engineArgs.append("--no-draft") }
 if let drafterPath { engineArgs += ["--drafter", drafterPath] }
 if let modelPath { engineArgs += ["--model", modelPath] }
 
-let eyes = DesktopEyes(w: capW, h: capH, enableMsr: useHwMsr)
+let eyes = DesktopEyes(w: capW, h: capH, enableMsr: useHwMsr, hdrCapture: hdrMode)
 eyes.roiNorm = roiSpec
 let client: DesktopEngineClient
 do {
@@ -2204,7 +2219,7 @@ Thread.detachNewThread {
     if !jsonMode {
         print("FlashCUA-Apple9 Live Desktop CUA")
         print("  Target  : \(eyes.targetLabel)")
-        print("  Input   : \(capW)x\(capH) | RLT=\(rltBudget) | AX=\(useAxGround ? "ON" : "OFF") | OCR=\(ocrMode.rawValue.uppercased()) | MSR_HW=\(eyes.hwMsrActive ? "ON" : "OFF") | Mode=\(hands.backgroundMode ? "BG-VIRTUAL" : "FG-HID") | Orb=\(showCursor ? "ON" : "OFF") | max_steps=\(maxSteps) | dry_run=\(dryRun)")
+        print("  Input   : \(capW)x\(capH) | RLT=\(rltBudget) | AX=\(useAxGround ? "ON" : "OFF") | OCR=\(ocrMode.rawValue.uppercased()) | SAL=\(saliencyMode.uppercased()) | HDR=\(hdrMode ? "MSR16" : "SDR") | MSR_HW=\(eyes.hwMsrActive ? "ON" : "OFF") | Mode=\(hands.backgroundMode ? "BG-VIRTUAL" : "FG-HID") | Orb=\(showCursor ? "ON" : "OFF") | max_steps=\(maxSteps) | dry_run=\(dryRun)")
         print("  Task    : \(taskGoal)")
         print("  Safety  : Press \(AbortGuard.requireModifierChord ? "Ctrl+Opt+ESC" : "ESC") anytime for immediate emergency stop")
     }
@@ -2214,6 +2229,8 @@ Thread.detachNewThread {
     }
 
     let ocrGrounder = LiveOCRGrounder()
+    let mediaCtx: OpaquePointer? = (saliencyMode != "off" || saveFramesDir != nil) ? fcua_media_create() : nil
+    defer { if let mc = mediaCtx { fcua_media_destroy(mc) } }
     var history: [String] = []
     var totalMsSum = 0.0
     var waitMsSum = 0.0
@@ -2247,11 +2264,28 @@ Thread.detachNewThread {
             break
         }
 
+        var savedFrameRel = ""
         if let saveFramesDir {
-            let ppmPath = "\(saveFramesDir)/step_\(String(format: "%02d", stepIdx)).ppm"
-            var ppmData = Data("P6\n\(capW) \(capH)\n255\n".utf8)
-            ppmData.append(contentsOf: frame.rgb)
-            try? ppmData.write(to: URL(fileURLWithPath: ppmPath))
+            let baseName = "step_\(String(format: "%02d", stepIdx))"
+            var savedHwJpg = false
+            if saveFormat != "ppm", let mc = mediaCtx, let pb = frame.pb {
+                let jpgName = "\(baseName).jpg"
+                let jpgPath = "\(saveFramesDir)/\(jpgName)"
+                var jpgBytes: Int = 0
+                var usedHw = false
+                if fcua_hw_jpeg_save_pb(mc, pb, jpgPath, 0.85, &jpgBytes, &usedHw) == 0 {
+                    savedHwJpg = true
+                    savedFrameRel = jpgName
+                }
+            }
+            if !savedHwJpg {
+                let ppmName = "\(baseName).ppm"
+                let ppmPath = "\(saveFramesDir)/\(ppmName)"
+                var ppmData = Data("P6\n\(capW) \(capH)\n255\n".utf8)
+                ppmData.append(contentsOf: frame.rgb)
+                try? ppmData.write(to: URL(fileURLWithPath: ppmPath))
+                savedFrameRel = ppmName
+            }
         }
 
         // Ultra-terse post-image action history + task-filtered live AXUIElement control map (<80 tok, 0 ms Chunk-0 re-prefill!)
@@ -2304,11 +2338,32 @@ Thread.detachNewThread {
         }
         if !axSnap.shortState.isEmpty { prevShortState = axSnap.shortState }
         if !axSnap.stateLine.isEmpty { prevStateLine = axSnap.stateLine }
+        // Probe 71 H15 ANE Visual Saliency (VCPImageSaliencyAnalyzer, 0% GPU, ~1.5-5 ms):
+        // Triggers on stalled steps or empty AX+OCR frames (or --saliency always) to suggest foveated «zoom!...» ROIs!
+        var saliencyHint = ""
+        let shouldRunSal = (saliencyMode == "always") ||
+            (saliencyMode == "auto" && (repeatNoChangeCount >= 1 || repeatRawCount >= 1 || axSnap.coordsToLabel.isEmpty))
+        if shouldRunSal, let mc = mediaCtx, let pb = frame.pb {
+            var boxes = [fcua_sal_box](repeating: fcua_sal_box(x1: 0, y1: 0, x2: 0, y2: 0, confidence: 0), count: 3)
+            var salCount: Int32 = 0
+            var salMs: Double = 0.0
+            let src = boxes.withUnsafeMutableBufferPointer { buf in
+                fcua_ane_saliency_boxes(mc, pb, buf.baseAddress, Int32(buf.count), &salCount, &salMs)
+            }
+            if src == 0 && salCount > 0 {
+                let parts = boxes.prefix(Int(salCount)).map { "(\($0.x1),\($0.y1))-(\($0.x2),\($0.y2))" }
+                saliencyHint = "Focus[\(parts.joined(separator: " "))]"
+                if debugAx && !jsonMode {
+                    print(String(format: "           [SAL:H15-ANE] %d box(es) in %.2f ms | %@", salCount, salMs, saliencyHint))
+                }
+            }
+        }
         var postNote = ""
         if let z = eyes.zoomNormRect {
             postNote += "\nZoom: active on (\(Int(z.minX)),\(Int(z.minY)))-(\(Int(z.maxX)),\(Int(z.maxY))) via MSR_ASE_CORE; coords 0..999 map inside zoomed view (call «unzoom!» to return)."
         }
         if !axSnap.uiLine.isEmpty { postNote += "\n\(axSnap.uiLine)" }
+        if !saliencyHint.isEmpty { postNote += "\n\(saliencyHint)" }
         if !planSteps.isEmpty {
             let clampedIdx = min(planCursor, planSteps.count - 1)
             let doneStr = planCursor > 0 ? "Completed \(planCursor)/\(planSteps.count). " : ""
@@ -2370,6 +2425,37 @@ Thread.detachNewThread {
         let parsed = reader.feed(ril[...])
         let errMsg = parsed.compactMap { DesktopHands.problem($0) }.first
         let desc = parsed.isEmpty ? "UNPARSED" : parsed.map { hands.describe($0) }.joined(separator: " > ")
+
+        if let saveFramesDir {
+            let trajPath = "\(saveFramesDir)/trajectory.jsonl"
+            let trajRec: [String: Any] = [
+                "step": stepIdx,
+                "frame": savedFrameRel,
+                "size": "\(capW)x\(capH)",
+                "task": taskGoal,
+                "ril": ril,
+                "action": desc,
+                "error": errMsg ?? "",
+                "ax_state": axSnap.stateLine,
+                "ui": axSnap.uiLine,
+                "tot_ms": totMs,
+                "vit_ms": vitMs,
+                "pre_ms": preMs,
+                "dec_ms": decMs
+            ]
+            if let jd = try? JSONSerialization.data(withJSONObject: trajRec),
+               var lineData = Optional(jd) {
+                lineData.append(0x0A)
+                if FileManager.default.fileExists(atPath: trajPath),
+                   let fh = FileHandle(forWritingAtPath: trajPath) {
+                    fh.seekToEndOfFile()
+                    fh.write(lineData)
+                    try? fh.close()
+                } else {
+                    try? lineData.write(to: URL(fileURLWithPath: trajPath))
+                }
+            }
+        }
 
         if jsonMode {
             let rec: [String: Any] = [

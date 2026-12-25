@@ -4,6 +4,7 @@
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -11,20 +12,16 @@ extern "C" {
 #endif
 
 typedef struct fcua_msr_ctx fcua_msr_ctx;
+typedef struct fcua_media_ctx fcua_media_ctx;
 
-// Create hardware Apple Silicon MSR_ASE_CORE (0x09b) + IosaColorManager context
-// via stock unprivileged userspace IOSurfaceAccelerator.framework (0% GPU / 0% CPU).
-// Returns NULL if unavailable (caller falls back gracefully to Accelerate vImage).
+// =============================================================================
+// 1. MSR17 / MSR_ASE_CORE (0x09b) Anti-Ringing Scaler, Post-Scaler ROI Histogram
+//    & Probe 57 0%-GPU IosaColorManagerMSR16 HDR10/EDR -> SDR Tone-Mapping
+// =============================================================================
+
 fcua_msr_ctx * fcua_msr_create(void);
 void           fcua_msr_destroy(fcua_msr_ctx * ctx);
 
-// Hardware scale srcSurface (32BGRA) -> RGB24 out_rgb (dst_w * dst_h * 3) AND compute
-// hardware 3x128-bin IosaColorManager histogram on exact post-scaler output ROI
-// (roi_x/y/w/h in dst_w x dst_h coordinates; roi_w/roi_h <= 0 => full dst_w x dst_h frame).
-//   - Automatically engages MSR_ASE_CORE DirectionalScalingEnable (0.0 LSB anti-ringing!) on upscale.
-//   - out_hist384 (optional, 384 uint32s = 3x128 bins) receives hardware pixel counts (exact to 1 px!).
-//   - Returns: 0 on success (with *out_used_ase set true if DirectionalScalingEnable was active),
-//              non-zero on failure (caller falls back to vImage).
 int fcua_msr_scale_bgra_to_rgb_and_hist(
     fcua_msr_ctx * ctx,
     IOSurfaceRef   src_surface,
@@ -39,9 +36,9 @@ int fcua_msr_scale_bgra_to_rgb_and_hist(
     bool *         out_used_ase
 );
 
-// Hardware foveated crop + MSR_ASE_CORE 0.0-LSB anti-ringing upscale from a sub-rectangle
-// (crop_x, crop_y, crop_w, crop_h in src_surface pixels; crop_w/crop_h <= 0 => full source)
-// into dst_w x dst_h RGB24 + optional post-scaler IosaColorManager 3x128-bin ROI histogram.
+// Supports 32BGRA SDR AND HDR surfaces (P010 'x420' / RGhA 64RGBAHalf / L10r):
+// automatically engages Probe 57 HDRProcessing + IosaColorManagerMSR16 (CommApi in_type=3)
+// when an HDR surface is supplied, and MSR_ASE_CORE DirectionalScalingEnable on upscales.
 int fcua_msr_crop_scale_bgra_to_rgb_and_hist(
     fcua_msr_ctx * ctx,
     IOSurfaceRef   src_surface,
@@ -60,8 +57,60 @@ int fcua_msr_crop_scale_bgra_to_rgb_and_hist(
     bool *         out_used_ase
 );
 
+// Explicit Probe 57 IosaColorManagerMSR16 HDR10 (PQ, op=1) / HLG (op=3) hardware tone-map
+// of a P010 ('x420') BT.2020 surface into an SDR 420v NV12 or 32BGRA surface (0% GPU).
+// Sets *out_cfg_bytes to the generated HDRProcessing MSR TLV size (48384 B when active).
+int fcua_msr_hdr_tonemap_surface(
+    fcua_msr_ctx * ctx,
+    IOSurfaceRef   src_hdr_surface,
+    IOSurfaceRef   dst_sdr_surface,
+    uint32_t       hdr_op,        // 1 = HDR10/PQ, 3 = HLG
+    float          max_panel_nits,// e.g. 100.0f for SDR
+    size_t *       out_cfg_bytes
+);
+
 // Compute exact L1 pixel-count delta between two 3x128-bin hardware histograms (0.1 us CPU!).
 uint64_t fcua_msr_hist_l1_diff(const uint32_t * hist_a384, const uint32_t * hist_b384);
+
+// =============================================================================
+// 2. Probe 74 (AppleJPEGHalV8 CMPhoto 0%-GPU HW JPEG) &
+//    Probe 71 (MediaAnalysis VCPImageSaliencyAnalyzer 1.56 ms H15 ANE Saliency)
+// =============================================================================
+
+typedef struct fcua_sal_box {
+    int   x1;        // 0..999 top-left normalized
+    int   y1;        // 0..999 top-left normalized
+    int   x2;        // 0..999 top-left normalized
+    int   y2;        // 0..999 top-left normalized
+    float confidence;
+} fcua_sal_box;
+
+fcua_media_ctx * fcua_media_create(void);
+void             fcua_media_destroy(fcua_media_ctx * ctx);
+
+// Encode a CVPixelBuffer (32BGRA or 420f/420v NV12) via AppleJPEGHalV8 CMPhotoCompressionSession
+// (QualityControllerType=3, RequireHardwareCodec=YES, ForceHighSpeed=YES, 0% GPU!).
+// 32BGRA inputs are converted on-die to 420f NV12 via MSR17 before hardware JPEG encoding.
+// Returns 0 on success and writes encoded JPEG bytes to out_path (and optional *out_bytes).
+int fcua_hw_jpeg_save_pb(
+    fcua_media_ctx * ctx,
+    CVPixelBufferRef pb,
+    const char *     out_path,
+    float            quality,      // 0.10 .. 0.98 (e.g. 0.85)
+    size_t *         out_bytes,
+    bool *           out_used_hw
+);
+
+// Run MediaAnalysis.framework VCPImageSaliencyAnalyzer on H15 ANE + MSR17 (0% GPU, ~1.5-5 ms).
+// Outputs top attention bounding boxes in FlashCUA top-left 0..999 coordinates.
+int fcua_ane_saliency_boxes(
+    fcua_media_ctx * ctx,
+    CVPixelBufferRef pb,
+    fcua_sal_box *   out_boxes,
+    int              max_boxes,
+    int *            out_count,
+    double *         out_elapsed_ms
+);
 
 #ifdef __cplusplus
 }
