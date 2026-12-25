@@ -49,7 +49,7 @@ CGEvent mouse/keyboard dispatch (postToPid for sandboxed target, HID for live de
 
 ---
 
-## Five Architectural Laws Discovered on Apple Silicon
+## Eight Architectural Laws Discovered on Apple Silicon
 
 1. **Hybrid GDN + QSA Token-Count Invariance Law:**
    30 of 40 layers in Qwen4-35B-A3B are recurrent Gated Delta Net (GDN) layers with no 2D M-RoPE—they infer spatial row/column structure from sequential token count. Dropping visual tokens before the LLM collapses grounding to 0% (snapping to `1/3` and `1/2`). Running Sparse ViT on `K` active cells and splicing into a full-grid `embd_cache` preserves 100% GDN token count and delivers **~2–3 px** grounding precision while cutting ViT cost by **3×–6.4×**.
@@ -60,15 +60,32 @@ CGEvent mouse/keyboard dispatch (postToPid for sandboxed target, HID for live de
 3. **Explicit 1D M-RoPE Suffix Positions in Mixed Multimodal Batches:**
    `common_batch::add()` initializes `pos = {p, 0, 0, 0}`, whereas separate text prefill under Qwen3VL/Qwen4VL M-RoPE uses `{p, p, p, 0}`. Setting `fused.tokens[idx].pos = {sp, sp, sp, 0}` makes fused single-dispatch `[image + suffix]` prefill bit-exact with split prefill.
 
-4. **DFlash2 On-GPU Vision Feature Injection Requires a Pure-Token View:**
-   `common_speculative_impl_draft_dflash::process()` rejects mixed batches where `has_token() == has_embd()`, even though `use_dev_features == true` only reads row indices and `pos[0]` from `ctx_tgt`'s GPU device feature buffer. Passing a pure-token `dft_view` (with consecutive 1D `pos[0] = start_img_tok + i`) **before** `common_speculative_begin()` injects all vision + suffix `hc_mixed` features zero-copy on GPU.
+4. **DFlash2 On-GPU Vision Feature Injection Requires a Pure-Token View + Post-Draft Noise-Block KV Trim:**
+   `common_speculative_impl_draft_dflash::process()` rejects mixed batches where `has_token() == has_embd()`, even though `use_dev_features == true` only reads row indices and `pos[0]` from `ctx_tgt`'s GPU device feature buffer. Passing a pure-token `dft_view` (per sub-batch, with consecutive 1D `pos[0] = start_img_tok + off + i`) **before** `common_speculative_begin()` injects all vision + suffix `hc_mixed` features zero-copy on GPU. Immediately after `common_speculative_draft()`, trimming `ctx_dft` at `dft_pos` (`llama_memory_seq_rm(..., 1, dft_pos, -1)`) removes temporary noise-block KV cells so subsequent `process()` calls never trigger a full `ctx_dft` KV wipe.
 
 5. **Preserve FP16 Precision on `fc.weight` and `selector_hidden.weight` When Merging DFlash2 LoRAs:**
    Stock text-trained DFlash2 has **0.000/11** acceptance on vision-conditioned RIL (`mean_len = 1.000`). A 7.35 MB LoRA trained in 43s on M3 Pro MPS lifts held-out `mean_len` to **4.375** (`p1=0.88, p2=0.81, p3=0.81`). Naive `Q4_K_M` re-quantization of the merged drafter corrupts the rank-16/32 vision-coordinate projections (`fc.weight` and `selector_hidden.weight`), whereas keeping those two tensors in **F16** inside a **Q8_0** merged drafter (`Qwen4-35B-A3B-DFlash2-RIL-Q8_0.gguf`, 370 MB) matches full FP16 LoRA acceptance (`65.7%`, up to `7/8` and `5/5` exact matches) with zero LoRA runtime matmul overhead.
 
+6. **Non-Preemptive `G15S` Compute Queues Mandate 0%-GPU CUA Vision Offload & Idle-Sleeping Overlays (Probe 60):**
+   Apple M3 Pro `G15S` compute queues do not preempt long kernels: even a tiny `0.255 ms` Metal command on a second `MTLCommandQueue` stalls `+87.33 ms` behind an active `llama.cpp` prefill kernel, and a continuous 60 Hz full-screen CoreAnimation overlay forces `WindowServer` to contend on the same G15S GPU every 16 ms. Offloading screen scaling, foveated crop-zoom, and hardware ROI change histograms to dedicated `MSR17` / `MSR_ASE_CORE` (`0x09b`) silicon (`src/flashcua_msr.mm`, `0%` GPU / `~0.18 W`) and sleeping the `FairyCursorOverlay` render timer (`src/flashcua_cursor.swift`) the instant glides complete keeps the G15S 100% dedicated to VLM inference.
+
+7. **Coded-Space UI Downscaling Parity via `DisablePseudoLinearScaling = @YES` (Probe 55, `MMIO 0x480`):**
+   Default macOS `IOSurfaceAccelerator` scales RGB in sRGB pseudo-linear light space, washing 1 px dark-on-light macOS UI hairlines and 9 px text from coded `(127,127,127)` up to `(187,187,187)` (`14.46 dB` PSNR delta vs PyTorch/PIL training preprocessors). Enabling `DisablePseudoLinearScaling = @YES` in `src/flashcua_msr.mm` restores exact coded-value averaging at `0.00 ms` / `0.00 W` overhead (`1,179 FPS` `1080p→540p` @ `0.035 W`).
+
+8. **Post-Scaler `IosaColorManager` ROI Coordinates & Zero-Ringing `MSR_ASE_CORE` Foveation (Probes 52 & Patch 0105):**
+   `IosaColorManager`'s `HistogramOffsetX/Y/Width/Height` (`HistogramBinMode = @1`, `uint32_t hbuf[4096]`, 3×128 bins at `hbuf[1..384]`) operate in **post-scaler output (`dst_w × dst_h`) coordinates**, not `src_w × src_h`. On foveated `«zoom!X1,Y1,X2,Y2»` crops (`>= 32×32` source), `DirectionalScalingEnable = @YES` engages `MSR_ASE_CORE` (`0x09b`) to eliminate polyphase sinc's `15.0` LSB ringing halo down to `0.0` LSB undershoot/overshoot.
+
 ---
 
-## Companion `llama.cpp` Patch (Patch 0095)
+## Future Zero-Copy Silicon Roadmap (Probes 55–62)
+
+- **In-Process Zero-Copy `MSR17 ↔ G15S` Metal ViT Path:** Eliminate the `'FCUA'` CPU RGB24 pipe by binding adaptive lossless-first compressed `IOSurface` targets (`-BGA` `0.77×` / `-RhA` `0.76×` RAM — `MaxDiff = 0.00` bit-exact lossless on UI/desktop tiles!) directly as `MTLTexture` on `G15S`, synchronized via zero-CPU hardware `MTLSharedEvent` (`SharedEventSrcRef`/`Wait`/`Signal`, `0.04 ms` overhead).
+- **0%-GPU HDR10 / EDR Display Normalization:** For HDR/EDR captures (`'L10r'`/`'RGhA'`), pass `HDREnable = @YES` + `HDRProcessing.framework` MSR TLV (`394.7 FPS` 1080p @ `+31–98 mW` MSR) to normalize HDR desktop pixels to SDR before ViT encoding without touching the GPU.
+- **Zero-Capture Screen-Activity Heartbeat & Telemetry:** Read unprivileged `24.0 MHz` `PMGR` duty-cycle counters (`IOReport("SoC Stats")` → `DEV130` ANE, `DEV144` MSR, `DEV155` `MSR_ASE_CORE`) and live `DCP` `[display stats]` (`frame_count`, `apl_sum`) to gate CUA wakeups at near-zero milliwatts when the display is idle.
+
+---
+
+## Companion `llama.cpp` Patches (`m3pro-hyperopt` @ `p0105-9df01a9d0`)
 
 The Active-Cell Sparse RLT ViT API lives in `/Volumes/External NVMe/Models/llama.cpp` (`m3pro-hyperopt`):
 - `tools/mtmd/mtmd.h`: exports `mtmd_qwen3vl_set_active_cells` / `mtmd_qwen3vl_get_active_cells`
