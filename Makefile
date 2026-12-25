@@ -10,9 +10,9 @@ LDFLAGS   := -L"$(LLAMA_LIB)" -Wl,-rpath,"$(LLAMA_LIB)" -lllama -lllama-common -
 SWIFTC    := swiftc
 SWIFTFLAGS := -O -framework AppKit -framework Carbon -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Accelerate
 
-.PHONY: all clean engine aim desktop sandbox harvest metallib
+.PHONY: all clean engine aim desktop sandbox ax harvest metallib
 
-all: metallib engine aim desktop sandbox harvest
+all: metallib engine aim desktop sandbox ax harvest
 
 bin:
 	@mkdir -p bin
@@ -35,6 +35,10 @@ bin/flashcua_desktop: src/flashcua_desktop.swift | bin
 sandbox: bin/flashcua_sandbox
 bin/flashcua_sandbox: src/flashcua_sandbox.swift | bin
 	$(SWIFTC) -O -framework AppKit $< -o $@
+
+ax: bin/flashcua_ax
+bin/flashcua_ax: src/flashcua_ax.swift | bin
+	$(SWIFTC) -O -framework AppKit -framework ApplicationServices -framework CoreGraphics $< -o $@
 
 harvest: bin/harvest_ril_df2d
 bin/harvest_ril_df2d: src/harvest_ril_df2d.cpp | bin metallib
