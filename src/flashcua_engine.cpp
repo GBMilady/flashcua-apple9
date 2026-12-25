@@ -122,6 +122,7 @@ struct EngineCfg {
     int n_ctx                = 8192;
     int n_threads            = 6;
     int max_tokens           = 14;
+    int think_budget         = 0;  // 0 = zero-thinking reflex (<think>\n\n</think>\n\n«); >0 = bounded micro-CoT before «...»!
     int max_x_digits         = 3; // 3 for 0..999, 4 for 1280x720
     int rlt_budget           = 0; // 0 = dense; >0 = active-cell RLT budget K (e.g. 48 for 448x256/640x384)
     int rlt_thresh           = 10; // per-channel pixel diff threshold for changed 32x32 cells
@@ -177,6 +178,7 @@ public:
     llama_token  tok_bang       = LLAMA_TOKEN_NULL;
     llama_token  tok_comma      = LLAMA_TOKEN_NULL;
     llama_token  tok_quote      = LLAMA_TOKEN_NULL;
+    llama_tokens close_think_tokens; // "</think>\n\n«" for exact budget-forced --think <N>!
     std::vector<llama_token> verb_tokens;
     std::vector<llama_token> quoted_verb_tokens; // type, done, fail, answer -> !"
     std::vector<llama_token> zero_verb_tokens;   // noop, wait, clear -> !»
@@ -320,17 +322,10 @@ public:
                     llama_memory_seq_cp(llama_get_memory(spec_init->context()), 1, slot, -1, -1);
                 }
                 ck.gpu_slot = slot;
+                row_ckpts.push_back(std::move(ck));
             } else {
-                size_t sz = llama_state_seq_get_size(ctx, 1);
-                ck.state.resize(sz);
-                llama_state_seq_get_data(ctx, ck.state.data(), sz, 1);
-                if (spec && spec_init && spec_init->context()) {
-                    size_t dsz = llama_state_seq_get_size(spec_init->context(), 1);
-                    ck.dft_state.resize(dsz);
-                    llama_state_seq_get_data(spec_init->context(), ck.dft_state.data(), dsz, 1);
-                }
+                break; // Keep row checkpoints strictly GPU-resident (avoid slow CPU state memcpy on tall portrait grids!)
             }
-            row_ckpts.push_back(std::move(ck));
         }
         have_row_ckpts = !row_ckpts.empty();
     }
@@ -542,6 +537,7 @@ public:
             if (t4.size() == 1) tok_comma = t4[0];
             auto t5 = common_tokenize(vocab, "\"", false, false);
             if (t5.size() == 1) tok_quote = t5[0];
+            close_think_tokens = common_tokenize(vocab, "</think>\n\n«", false, true);
             for (const char * v : { "click", "right", "middle", "double", "double_click", "triple", "move", "drag", "scroll", "mousedown", "mouseup", "key", "keydown", "keyup", "type", "noop", "wait", "answer", "done", "fail", "clear" }) {
                 auto tv = common_tokenize(vocab, v, false, false);
                 if (tv.size() == 1) verb_tokens.push_back(tv[0]);
@@ -583,10 +579,13 @@ public:
         // Even cleaner: tokenize a template string with <__media__> once to extract exact prefix & suffix tokens
         // around the image chunk (guarantees 100% identical special tokens to mtmd_tokenize!).
         const std::string marker = "<__media__>";
+        const std::string asst_lead = (cfg.think_budget > 0)
+            ? "<|im_start|>assistant\n<think>\n"
+            : ("<|im_start|>assistant\n<think>\n\n</think>\n\n" + cfg.asst_prefix);
         std::string full_tmpl =
             "<|im_start|>system\n" + cfg.sys_prompt + "<|im_end|>\n"
             "<|im_start|>user\n" + cfg.user_prefix + marker + "<|im_end|>\n"
-            "<|im_start|>assistant\n<think>\n\n</think>\n\n" + cfg.asst_prefix;
+            + asst_lead;
 
         std::vector<uint8_t> tiny_rgb(64 * 64 * 3, 128);
         mtmd_bitmap * bm = mtmd_bitmap_init(64, 64, tiny_rgb.data());
@@ -926,7 +925,8 @@ public:
 
         // 4. Ultra-fast RIL Decode Loop (DFlash2 speculative or Pure AR) with instant '»' stop!
         const double t_dec0 = now_ms();
-        std::string gen_text = cfg.asst_prefix;
+        std::string gen_text = (cfg.think_budget > 0) ? "" : cfg.asst_prefix;
+        const int eff_max_tok = cfg.max_tokens + cfg.think_budget;
         llama_pos n_past = pos_after_img + (llama_pos) suffix_tokens.size();
 
         auto is_ril_verb = [&](llama_token t) -> bool {
@@ -971,9 +971,12 @@ public:
             std::string piece = common_token_to_piece(vocab, t, false);
             gen_text += piece;
             if (t == tok_close_guil || piece.find("»") != std::string::npos || gen_text.find("»") != std::string::npos) {
-                return true;
+                // Only stop on '»' once outside <think>...</think> (or when think_budget == 0)
+                if (cfg.think_budget == 0 || gen_text.find("</think>") != std::string::npos) {
+                    return true;
+                }
             }
-            if (cfg.ril_spec && cfg.early_stop_2coord) {
+            if (cfg.ril_spec && cfg.early_stop_2coord && cfg.think_budget == 0) {
                 int xd = 0, yd = 0; bool sc = false, is2 = false;
                 parse_coord_state(gen_text, xd, sc, yd, is2);
                 if (is2 && sc && xd >= 1 && yd == 3) {
@@ -981,20 +984,47 @@ public:
                     return true;
                 }
             }
-            return res.n_gen >= cfg.max_tokens;
+            return res.n_gen >= eff_max_tok;
         };
 
         bool done = append_and_check_stop(tok);
+        bool forced_close_think = false;
         common_batch dec_batch(ctx);
         llama_tokens draft_out;
         llama_tokens running_prompt = suffix_tokens;
         running_prompt.push_back(tok);
 
         while (!done) {
+            // Exact budget-forcing for --think <N>: if thinking reaches think_budget without closing </think>,
+            // inject "</think>\n\n«" cleanly into target & drafter KV so a valid RIL command is ALWAYS emitted!
+            if (cfg.think_budget > 0 && !forced_close_think && res.n_gen >= cfg.think_budget &&
+                gen_text.find("</think>") == std::string::npos && !close_think_tokens.empty()) {
+                forced_close_think = true;
+                dec_batch.clear();
+                dec_batch.add(tok, n_past, /*seq_id=*/ 1, false);
+                for (size_t k = 0; k < close_think_tokens.size(); ++k) {
+                    const bool is_last = (k + 1 == close_think_tokens.size());
+                    dec_batch.add(close_think_tokens[k], n_past + 1 + (llama_pos) k, /*seq_id=*/ 1, is_last);
+                }
+                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, dec_batch.get()) != 0) break;
+                const int32_t n_inj = dec_batch.size();
+                if (spec && spec_init && spec_init->context()) {
+                    for (int32_t j = 0; j < n_inj; ++j) dec_batch.tokens[j].pos[0] = dft_pos + j;
+                    common_speculative_process(spec, dec_batch);
+                    dft_pos += n_inj;
+                }
+                n_past += n_inj;
+                gen_text += "</think>\n\n«";
+                for (auto ct : close_think_tokens) running_prompt.push_back(ct);
+                tok = argmax_logits(llama_get_logits_ith(ctx, n_inj - 1), n_vocab);
+                running_prompt.push_back(tok);
+                done = append_and_check_stop(tok);
+                continue;
+            }
             if (spec) {
                 auto & dp = common_speculative_get_draft_params(spec, /*seq_id=*/ 1);
                 dp.drafting = true;
-                dp.n_max    = std::min(11, cfg.max_tokens - res.n_gen);
+                dp.n_max    = std::min(11, eff_max_tok - res.n_gen);
                 dp.pos0     = dft_pos;
                 dp.id_last  = tok;
                 dp.prompt   = &running_prompt;
@@ -1009,7 +1039,7 @@ public:
                 // Enforce deterministic RIL delimiters ('!' after verb, '!"' after type/done/fail,
                 // '!»' after noop/wait, ',' after 3 X-digits, '»' after 3 Y-digits) BEFORE target
                 // verification (100% lossless greedy verification!).
-                if (cfg.ril_spec) {
+                if (cfg.ril_spec && (cfg.think_budget == 0 || gen_text.find("</think>") != std::string::npos)) {
                     if (tok_bang != LLAMA_TOKEN_NULL && is_ril_verb(tok) && gen_text.find('!') == std::string::npos) {
                         if (is_zero_verb(tok) && tok_close_guil != LLAMA_TOKEN_NULL) {
                             draft_out = { tok_bang, tok_close_guil };
@@ -1128,7 +1158,7 @@ public:
             } else {
                 // Pure AR + RIL Grammar-Guided Zero-Cost Speculation (100% bit-exact greedy!)
                 llama_token spec_tok = LLAMA_TOKEN_NULL;
-                if (cfg.ril_spec) {
+                if (cfg.ril_spec && (cfg.think_budget == 0 || gen_text.find("</think>") != std::string::npos)) {
                     if (tok_bang != LLAMA_TOKEN_NULL && is_ril_verb(tok) && gen_text.find('!') == std::string::npos) {
                         spec_tok = tok_bang;
                     } else if (tok_comma != LLAMA_TOKEN_NULL) {
@@ -1180,7 +1210,22 @@ public:
         res.dec_ms = now_ms() - t_dec0;
         res.ckpt_rows = ckpt_used_rows;
         res.tot_ms = now_ms() - t_all0;
-        res.ril = gen_text;
+        if (cfg.think_budget > 0) {
+            // Strip <think>...</think> prefix and return the clean «...» RIL command
+            size_t end_th = gen_text.find("</think>");
+            size_t search_from = (end_th != std::string::npos) ? (end_th + 8) : 0;
+            size_t b = gen_text.find("«", search_from);
+            size_t e = (b != std::string::npos) ? gen_text.find("»", b) : std::string::npos;
+            if (b != std::string::npos && e != std::string::npos) {
+                res.ril = gen_text.substr(b, e - b + 2); // "»" is 2 UTF-8 bytes
+            } else if (b != std::string::npos) {
+                res.ril = gen_text.substr(b);
+            } else {
+                res.ril = gen_text;
+            }
+        } else {
+            res.ril = gen_text;
+        }
 
         // Build/refresh GPU-resident top-row checkpoints immediately on Frame 0 / scene cut so
         // real desktop apps immediately reuse unchanged top rows (titlebar/toolbar/header) on Step 2+
@@ -1209,8 +1254,9 @@ int main(int argc, char ** argv) {
         else if (a == "--sys"     && i + 1 < argc) cfg.sys_prompt   = argv[++i];
         else if (a == "--task"    && i + 1 < argc) cfg.user_prefix  = argv[++i];
         else if (a == "--prefix"  && i + 1 < argc) cfg.asst_prefix  = argv[++i];
-        else if (a == "--max-tok" && i + 1 < argc) cfg.max_tokens   = std::atoi(argv[++i]);
-        else if (a == "--max-xd"  && i + 1 < argc) cfg.max_x_digits = std::atoi(argv[++i]);
+        else if (a == "--max-tok" && i + 1 < argc) cfg.max_tokens        = std::atoi(argv[++i]);
+        else if (a == "--think"   && i + 1 < argc) cfg.think_budget      = std::atoi(argv[++i]);
+        else if (a == "--max-xd"  && i + 1 < argc) cfg.max_x_digits      = std::atoi(argv[++i]);
         else if (a == "--rlt"     && i + 1 < argc) cfg.rlt_budget   = std::atoi(argv[++i]);
         else if (a == "--rlt-thr" && i + 1 < argc) cfg.rlt_thresh   = std::atoi(argv[++i]);
         else if (a == "--rlt-halo"&& i + 1 < argc) cfg.rlt_halo     = std::atoi(argv[++i]);

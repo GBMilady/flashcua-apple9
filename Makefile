@@ -8,7 +8,7 @@ INCLUDES  := -I"$(LLAMA_DIR)/include" -I"$(LLAMA_DIR)/src" -I"$(LLAMA_DIR)/ggml/
 LDFLAGS   := -L"$(LLAMA_LIB)" -Wl,-rpath,"$(LLAMA_LIB)" -lllama -lllama-common -lmtmd -lggml -lggml-base
 
 SWIFTC    := swiftc
-SWIFTFLAGS := -O -framework AppKit -framework Carbon -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Accelerate
+SWIFTFLAGS := -O -framework AppKit -framework Carbon -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Accelerate -framework IOSurface
 
 .PHONY: all clean engine aim desktop sandbox ax harvest metallib
 
@@ -16,6 +16,9 @@ all: metallib engine aim desktop sandbox ax harvest
 
 bin:
 	@mkdir -p bin
+
+bin/flashcua_msr.o: src/flashcua_msr.mm src/flashcua_msr.h | bin
+	$(CXX) -O3 -std=c++17 -ObjC++ -fobjc-arc -Wall -Wextra -c $< -o $@
 
 metallib: bin
 	@ln -sfn "$(METALLIB)" bin/default.metallib
@@ -29,8 +32,8 @@ bin/flashcua_aim: src/flashcua_aim.swift | bin
 	$(SWIFTC) $(SWIFTFLAGS) $< -o $@
 
 desktop: bin/flashcua_desktop
-bin/flashcua_desktop: src/flashcua_desktop.swift | bin
-	$(SWIFTC) $(SWIFTFLAGS) $< -o $@
+bin/flashcua_desktop: src/flashcua_desktop.swift bin/flashcua_msr.o src/flashcua_msr.h | bin
+	$(SWIFTC) $(SWIFTFLAGS) -import-objc-header src/flashcua_msr.h src/flashcua_desktop.swift bin/flashcua_msr.o -lc++ -o $@
 
 sandbox: bin/flashcua_sandbox
 bin/flashcua_sandbox: src/flashcua_sandbox.swift | bin

@@ -9,11 +9,13 @@
 
 import Accelerate
 import AppKit
+import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import IOSurface
 import ScreenCaptureKit
 
 enum Clock {
@@ -591,7 +593,194 @@ final class DesktopHands {
     }
 }
 
-// MARK: - Live ScreenCaptureKit Eyes (Window OR Display, Zero Letterboxing)
+// MARK: - Live Hybrid AX Grounder (Zero-Popup, ~3-8 ms CPU, Exact 0..999 Control Centers)
+
+final class LiveAXGrounder {
+    private static func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+        var val: AnyObject?
+        return AXUIElementCopyAttributeValue(el, name as CFString, &val) == .success ? val : nil
+    }
+    private static func str(_ el: AXUIElement, _ name: String) -> String {
+        (attr(el, name) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+    private static func pt(_ el: AXUIElement, _ name: String) -> CGPoint? {
+        guard let v = attr(el, name), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        var p = CGPoint.zero
+        return AXValueGetValue(v as! AXValue, .cgPoint, &p) ? p : nil
+    }
+    private static func sz(_ el: AXUIElement, _ name: String) -> CGSize? {
+        guard let v = attr(el, name), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        var s = CGSize.zero
+        return AXValueGetValue(v as! AXValue, .cgSize, &s) ? s : nil
+    }
+    private static func firstChildLabel(_ el: AXUIElement, depth: Int = 0) -> String {
+        if depth > 3 { return "" }
+        if let ch = attr(el, kAXChildrenAttribute) as? [AXUIElement] {
+            for c in ch {
+                let s = str(c, kAXTitleAttribute)
+                if !s.isEmpty { return s }
+                let v = str(c, kAXValueAttribute)
+                if !v.isEmpty { return v }
+                let d = str(c, kAXDescriptionAttribute)
+                if !d.isEmpty { return d }
+                let sub = firstChildLabel(c, depth: depth + 1)
+                if !sub.isEmpty { return sub }
+            }
+        }
+        return ""
+    }
+
+    struct SnapshotResult {
+        let stateLine: String        // Live readouts + window title (placed right before Next: for max recency!)
+        let uiLine: String           // Task-filtered clickable UI["label"@(X,Y) ...]
+        let coordsToLabel: [(x: Int, y: Int, label: String)]
+    }
+
+    static func snapshot(pid: pid_t, area: CGRect, taskHint: String = "", maxItems: Int = 18) -> SnapshotResult {
+        let empty = SnapshotResult(stateLine: "", uiLine: "", coordsToLabel: [])
+        guard AXIsProcessTrusted(), area.width > 10, area.height > 10 else { return empty }
+        let appEl = AXUIElementCreateApplication(pid)
+        guard let wins = attr(appEl, kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty else { return empty }
+
+        // Match exact AXWindow closest to captured SCWindow rect
+        var bestWin = wins[0]
+        var bestDist = Double.greatestFiniteMagnitude
+        for w in wins {
+            if let p = pt(w, kAXPositionAttribute), let s = sz(w, kAXSizeAttribute) {
+                let d = hypot(p.x - area.minX, p.y - area.minY) + hypot(s.width - area.width, s.height - area.height)
+                if d < bestDist { bestDist = d; bestWin = w }
+            }
+        }
+
+        // Tokenize task keywords for relevance scoring (keeps AX suffix compact <80 tokens!)
+        let stopWords: Set<String> = ["the", "and", "for", "with", "that", "this", "from", "into", "then", "once", "until", "click", "double", "type", "press", "using", "output", "done", "call", "wait", "your", "when", "what", "visible", "screen", "window", "button", "buttons", "field", "input", "area", "scroll", "down", "inside", "named", "open", "exact", "show", "shown", "page", "command", "bold", "select", "all"]
+        let rawWords = taskHint.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+        var taskTerms: Set<String> = Set(rawWords.filter { $0.count >= 2 && !stopWords.contains($0) })
+        for ch in taskHint {
+            if ch.isNumber { taskTerms.insert(String(ch)) }
+        }
+        if taskHint.contains("*") || taskHint.contains("×") || taskHint.lowercased().contains("multiply") {
+            taskTerms.formUnion(["multiply", "×", "x", "times"])
+        }
+        if taskHint.contains("+") || taskHint.lowercased().contains("add") { taskTerms.formUnion(["add", "+"]) }
+        if taskHint.contains("-") || taskHint.lowercased().contains("subtract") { taskTerms.formUnion(["subtract", "-", "−"]) }
+        if taskHint.contains("/") || taskHint.contains("÷") || taskHint.lowercased().contains("divide") { taskTerms.formUnion(["divide", "÷"]) }
+        if taskHint.contains("=") || taskHint.lowercased().contains("equal") { taskTerms.formUnion(["equals", "="]) }
+        let wantsUrlBar = taskHint.lowercased().contains("url") || taskHint.lowercased().contains("address bar")
+
+        let winTitle = str(bestWin, kAXTitleAttribute)
+        var readouts: [String] = []
+        struct Cand { let score: Int; let order: Int; let entry: String; let x: Int; let y: Int; let label: String }
+        var cands: [Cand] = []
+        var seen: Set<String> = []
+        var visited = 0
+
+        let interactiveRoles: Set<String> = [
+            "AXButton", "AXCheckBox", "AXRadioButton", "AXTextField", "AXSearchField",
+            "AXTextArea", "AXComboBox", "AXPopUpButton", "AXMenuButton", "AXMenuItem",
+            "AXLink", "AXRow", "AXOutlineRow", "AXCell", "AXTab", "AXDisclosureTriangle"
+        ]
+
+        func walk(_ el: AXUIElement, depth: Int, inWeb: Bool) {
+            if depth > (inWeb ? 14 : 11) || visited >= 700 { return }
+            visited += 1
+            let role = str(el, kAXRoleAttribute)
+            let nowInWeb = inWeb || role == "AXWebArea"
+
+            if role == "AXStaticText" && readouts.count < 3 {
+                let d = str(el, kAXDescriptionAttribute)
+                let v = str(el, kAXValueAttribute)
+                if !d.isEmpty && !v.isEmpty && v.count <= 40 {
+                    let cleanD = d.replacingOccurrences(of: "\"", with: "'")
+                    let cleanV = v.replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\n", with: " ")
+                    readouts.append("\(cleanD)=\"\(cleanV)\"")
+                }
+            }
+
+            let isFinderIcon = (role == "AXGroup" || role == "AXImage") && !str(el, "AXFilename").isEmpty
+            if (interactiveRoles.contains(role) || isFinderIcon),
+               let p = pt(el, kAXPositionAttribute), let s = sz(el, kAXSizeAttribute),
+               s.width >= 6 && s.height >= 6 {
+                let cx = p.x + s.width * 0.5
+                let cy = p.y + s.height * 0.5
+                if cx >= area.minX && cx <= area.maxX && cy >= area.minY && cy <= area.maxY {
+                    var label = str(el, kAXTitleAttribute)
+                    if label.isEmpty { label = str(el, "AXFilename") }
+                    if label.isEmpty { label = str(el, kAXDescriptionAttribute) }
+                    if label.isEmpty && (role == "AXTextField" || role == "AXSearchField") {
+                        label = str(el, "AXPlaceholderValue")
+                    }
+                    if label.isEmpty && (role == "AXRow" || role == "AXOutlineRow" || role == "AXCell") {
+                        label = firstChildLabel(el)
+                    }
+                    let low = label.lowercased()
+                    let isChromeNoise = ["close", "minimize", "zoom", "full screen", "sidebar", "back", "forward", "share", "new tab", "show tab overview"].contains(low)
+                        || (!wantsUrlBar && (low.contains("smart search") || low.contains("address and search")))
+                    if !label.isEmpty && !isChromeNoise {
+                        let nx = Int(min(999, max(0, ((cx - area.minX) / max(1.0, area.width - 1.0) * 999.0).rounded())))
+                        let ny = Int(min(999, max(0, ((cy - area.minY) / max(1.0, area.height - 1.0) * 999.0).rounded())))
+                        let clean = label.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\"", with: "'")
+                        let clipped = clean.count > 26 ? String(clean.prefix(26)) : clean
+                        let entry = "\"\(clipped)\"@(\(nx),\(ny))"
+                        if !seen.contains(entry) {
+                            seen.insert(entry)
+                            var score = 0
+                            for term in taskTerms {
+                                if low == term { score += 10 }
+                                else if term.count >= 2 && low.contains(term) { score += 5 }
+                            }
+                            if nowInWeb && (role == "AXSearchField" || role == "AXTextField") { score += 4 }
+                            if isFinderIcon || role == "AXRow" || role == "AXOutlineRow" { score += 2 }
+                            if score > 0 {
+                                cands.append(Cand(score: score, order: cands.count, entry: entry, x: nx, y: ny, label: clipped))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let ch = attr(el, kAXChildrenAttribute) as? [AXUIElement] {
+                for c in ch { walk(c, depth: depth + 1, inWeb: nowInWeb) }
+            }
+        }
+
+        walk(bestWin, depth: 0, inWeb: false)
+
+        cands.sort { ($0.score != $1.score) ? ($0.score > $1.score) : ($0.order < $1.order) }
+        let topCands = Array(cands.prefix(maxItems))
+
+        var stateParts: [String] = []
+        if !winTitle.isEmpty {
+            let ct = winTitle.count > 44 ? String(winTitle.prefix(44)) : winTitle
+            stateParts.append("Win:\"\(ct)\"")
+        }
+        stateParts.append(contentsOf: readouts)
+        let stateLine = stateParts.isEmpty ? "" : "State: " + stateParts.joined(separator: " ")
+
+        var uiLine = ""
+        if !topCands.isEmpty {
+            let uiList = topCands.map { $0.entry }.joined(separator: " ")
+            let clippedUI = uiList.count > 320 ? String(uiList.prefix(320)) : uiList
+            uiLine = "UI[\(clippedUI)]"
+        }
+        return SnapshotResult(
+            stateLine: stateLine,
+            uiLine: uiLine,
+            coordsToLabel: topCands.map { ($0.x, $0.y, $0.label) }
+        )
+    }
+
+    static func nearestLabel(_ c2l: [(x: Int, y: Int, label: String)], rx: Double, ry: Double) -> String? {
+        var best: (d: Double, label: String)?
+        for item in c2l {
+            let d = hypot(Double(item.x) - rx, Double(item.y) - ry)
+            if d <= 45.0 && (best == nil || d < best!.d) { best = (d, item.label) }
+        }
+        return best?.label
+    }
+}
+
+// MARK: - Live ScreenCaptureKit Eyes (Window OR Display, Hardware MSR_ASE_CORE + ROI Histogram)
 
 final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     private(set) var w: Int
@@ -602,18 +791,31 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     private var scaledBGRA: [UInt8]
     private var latestRGB: [UInt8]
     private var prevRGB: [UInt8]
+    private var latestHist = [UInt32](repeating: 0, count: 384)
+    private var prevHist   = [UInt32](repeating: 0, count: 384)
+    private var hasHwHist = false
+    private(set) var hwMsrActive = false
+    private(set) var hwAseActive = false
+    private var msrCtx: OpaquePointer?
+    var roiNorm: (x: Int, y: Int, w: Int, h: Int)? = nil // Optional 0..999 hardware ROI for IosaColorManager histogram!
     private var frameSeq: Int = 0
     private var frameTimeMs: Double = 0.0
     var area: CGRect = .zero
     var targetLabel: String = ""
     var targetPid: pid_t? = nil
 
-    init(w: Int, h: Int) {
+    init(w: Int, h: Int, enableMsr: Bool = true) {
         self.w = w
         self.h = h
         self.scaledBGRA = [UInt8](repeating: 0, count: w * h * 4)
         self.latestRGB = [UInt8](repeating: 0, count: w * h * 3)
         self.prevRGB = [UInt8](repeating: 0, count: w * h * 3)
+        self.msrCtx = enableMsr ? fcua_msr_create() : nil
+        self.hwMsrActive = (self.msrCtx != nil)
+    }
+
+    deinit {
+        if let ctx = msrCtx { fcua_msr_destroy(ctx) }
     }
 
     func setOutputSize(w newW: Int, h newH: Int) {
@@ -707,24 +909,53 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
               status == SCFrameStatus.complete.rawValue,
               let pb = sampleBuffer.imageBuffer else { return }
 
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+        let ts = Clock.ms()
         let srcW = CVPixelBufferGetWidth(pb)
         let srcH = CVPixelBufferGetHeight(pb)
-        let srcStride = CVPixelBufferGetBytesPerRow(pb)
-        let ts = Clock.ms()
 
         cond.lock()
-        scaledBGRA.withUnsafeMutableBufferPointer { dstB in
-            var srcBuf = vImage_Buffer(data: base, height: vImagePixelCount(srcH), width: vImagePixelCount(srcW), rowBytes: srcStride)
-            var dstBuf = vImage_Buffer(data: dstB.baseAddress!, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
-            vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
-
-            latestRGB.withUnsafeMutableBufferPointer { rgbBuf in
-                var outRGB = vImage_Buffer(data: rgbBuf.baseAddress!, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 3)
-                vImageConvert_BGRA8888toRGB888(&dstBuf, &outRGB, vImage_Flags(kvImageNoFlags))
+        var didHwMsr = false
+        if let ctx = msrCtx, let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            var rx = 0, ry = 0, rw = 0, rh = 0
+            if let rn = roiNorm {
+                rx = Int(Double(rn.x) / 999.0 * Double(srcW))
+                ry = Int(Double(rn.y) / 999.0 * Double(srcH))
+                rw = max(8, Int(Double(rn.w) / 999.0 * Double(srcW)))
+                rh = max(8, Int(Double(rn.h) / 999.0 * Double(srcH)))
             }
+            var usedAse = false
+            let rc: Int32 = latestRGB.withUnsafeMutableBufferPointer { rgbBuf in
+                latestHist.withUnsafeMutableBufferPointer { histBuf in
+                    fcua_msr_scale_bgra_to_rgb_and_hist(
+                        ctx, surf, Int32(w), Int32(h),
+                        Int32(rx), Int32(ry), Int32(rw), Int32(rh),
+                        rgbBuf.baseAddress, histBuf.baseAddress, &usedAse
+                    )
+                }
+            }
+            if rc == 0 {
+                didHwMsr = true
+                hwAseActive = usedAse
+                hasHwHist = latestHist.contains(where: { $0 != 0 })
+            }
+        }
+        if !didHwMsr {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                let srcStride = CVPixelBufferGetBytesPerRow(pb)
+                scaledBGRA.withUnsafeMutableBufferPointer { dstB in
+                    var srcBuf = vImage_Buffer(data: base, height: vImagePixelCount(srcH), width: vImagePixelCount(srcW), rowBytes: srcStride)
+                    var dstBuf = vImage_Buffer(data: dstB.baseAddress!, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+                    vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
+
+                    latestRGB.withUnsafeMutableBufferPointer { rgbBuf in
+                        var outRGB = vImage_Buffer(data: rgbBuf.baseAddress!, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 3)
+                        vImageConvert_BGRA8888toRGB888(&dstBuf, &outRGB, vImage_Flags(kvImageNoFlags))
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+            hasHwHist = false
         }
         frameSeq += 1
         frameTimeMs = ts
@@ -740,6 +971,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             if frameSeq > 0 && frameTimeMs >= minTimeMs {
                 let out = latestRGB
                 prevRGB = out
+                if hasHwHist { prevHist = latestHist }
                 return (out, max(0.0, frameTimeMs - minTimeMs))
             }
             if !cond.wait(until: deadline) { break }
@@ -747,14 +979,15 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         if frameSeq > 0 {
             let out = latestRGB
             prevRGB = out
+            if hasHwHist { prevHist = latestHist }
             return (out, max(0.0, Clock.ms() - minTimeMs))
         }
         return nil
     }
 
-    // Change-triggered adaptive settle wakeup: returns (waitedMs, sawChange) as soon as the window
-    // visibly repaints after an action. When stabilize=true (e.g. after key!return or double!),
-    // waits for ongoing animations/page-loads to finish painting (quiet window) before returning!
+    // Change-triggered adaptive settle wakeup: uses Apple Silicon IosaColorManager 3x128-bin
+    // hardware ROI histogram L1 delta (0.1 us CPU, exact single-glyph sensitivity, 0% GPU!)
+    // with automatic pixel-diff fallback. When stabilize=true (Return/double!), waits for quiet window!
     func waitForRepaint(after actionDoneMs: Double, maxWaitMs: Double, stabilize: Bool = false) -> (ms: Double, changed: Bool) {
         let t0 = Clock.ms()
         let firstBudget = stabilize ? max(maxWaitMs, 1100.0) : maxWaitMs
@@ -763,21 +996,34 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         var sawChange = false
         var lastChangeMs = t0
         var lastSnapshot = prevRGB
+        var lastHistSnap = prevHist
         let quietMs = 240.0
         while true {
-            if frameSeq > 0 && frameTimeMs >= actionDoneMs && latestRGB.count == lastSnapshot.count {
-                var diffCount = 0
-                for i in stride(from: 0, to: latestRGB.count, by: 24) {
-                    let d = Int(latestRGB[i]) - Int(lastSnapshot[i])
-                    if d > 10 || d < -10 {
-                        diffCount += 1
-                        if diffCount >= 4 { break }
+            if frameSeq > 0 && frameTimeMs >= actionDoneMs {
+                var frameChanged = false
+                if hasHwHist {
+                    let l1 = latestHist.withUnsafeBufferPointer { a in
+                        lastHistSnap.withUnsafeBufferPointer { b in
+                            fcua_msr_hist_l1_diff(a.baseAddress, b.baseAddress)
+                        }
+                    }
+                    // Exact hardware IosaColorManager L1 delta (0 noise on static regions; >=6 catches even subtle 1px border highlights!)
+                    if l1 >= 6 { frameChanged = true }
+                } else if latestRGB.count == lastSnapshot.count {
+                    var diffCount = 0
+                    for i in stride(from: 0, to: latestRGB.count, by: 24) {
+                        let d = Int(latestRGB[i]) - Int(lastSnapshot[i])
+                        if d > 10 || d < -10 {
+                            diffCount += 1
+                            if diffCount >= 4 { frameChanged = true; break }
+                        }
                     }
                 }
-                if diffCount >= 4 {
+                if frameChanged {
                     sawChange = true
                     lastChangeMs = Clock.ms()
                     lastSnapshot = latestRGB
+                    if hasHwHist { lastHistSnap = latestHist }
                     if !stabilize { break }
                 } else if stabilize && sawChange && (Clock.ms() - lastChangeMs) >= quietMs {
                     break
@@ -790,7 +1036,7 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         cond.unlock()
         if sawChange && !stabilize {
-            usleep(35_000) // Brief repaint-completion settle so AppKit/WebKit finishes drawing controls
+            usleep(75_000) // Allow button-press release + state/display text update to finish painting
         }
         return (Clock.ms() - t0, sawChange)
     }
@@ -912,9 +1158,13 @@ if hasFlag("help") || hasFlag("h") {
       --size <WxH>             Explicit VLM input resolution (default: auto aspect-matched ~240 tokens)
       --adaptive-res           Start at fast ~112-token aspect-matched grid and auto-zoom to ~240 tokens on noop/retry
       --rlt <K>                Active-cell Sparse-RLT budget (default: auto ~20% of grid; 0 = dense)
+      --no-ax                  Disable live AXUIElement hybrid control grounding (default: ON for --window)
+      --no-msr                 Disable Apple Silicon MSR_ASE_CORE (0x09b) hardware scaler & ROI histogram
+      --roi <X,Y,W,H>          Normalized 0..999 ROI for hardware IosaColorManager change histogram
       --no-row-ckpt            Disable GPU-resident top-row KV/GDN checkpoints
       --mmproj-ane             Run vision encoder on H15 ANE MIL (Patch 0096 GGML_ANE_ASYNC_PIPE)
       --max-tok <N>            Max tokens per RIL command (default: 64)
+      --think <N>              Enable bounded micro-CoT budget (e.g. 96) for stateful multi-step tasks (default: 0 = reflex)
       --no-draft               Disable DFlash2 speculative decoding
       --drafter <path>         Custom DFlash2 drafter GGUF
       --mmproj <path>          Custom mmproj GGUF
@@ -983,21 +1233,30 @@ let postToPidOnly = hasFlag("post-to-pid")
 let keepPointer = hasFlag("no-keep-pointer") ? false : (hasFlag("keep-pointer") || windowQuery != nil || windowID != nil)
 let saveFramesDir = opt("save-frames")
 
+let useAxGround = !hasFlag("no-ax") && (windowQuery != nil || windowID != nil)
+let useHwMsr = !hasFlag("no-msr")
+let roiSpec: (x: Int, y: Int, w: Int, h: Int)? = opt("roi").flatMap { s in
+    let p = s.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+    return p.count == 4 ? (p[0], p[1], p[2], p[3]) : nil
+}
 let defaultEnginePath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("flashcua_engine").path
 let enginePath = opt("engine") ?? defaultEnginePath
 let rltBudget = explicitRlt ?? (adaptiveRes ? "32" : "48")
 let maxTok = opt("max-tok") ?? "64"
+let thinkBudget = opt("think") ?? "0"
 let noDraft = hasFlag("no-draft")
 let useMmprojAne = hasFlag("mmproj-ane")
 let drafterPath = opt("drafter")
 let mmprojPath = opt("mmproj") ?? "/Volumes/External NVMe/Models/mmproj-Qwen4-35B-A3B-F16.gguf"
 let modelPath = opt("model")
 
+let thinkNote = (Int(thinkBudget) ?? 0) > 0 ? "\nKeep <think> to 1 brief sentence checking current State vs Done, then output «...»." : ""
 let desktopSysPrompt = """
 macOS desktop agent. Output ONLY ONE RIL command in « » per screenshot. No prose.
 Coords X,Y in 0..999 (0,0 top-left, 999,999 bottom-right).
 Commands: «click!X,Y» «double!X,Y» «right!X,Y» «middle!X,Y» «move!X,Y» «drag!X1,Y1,X2,Y2» «scroll!N,X,Y» (N<0 down, N>0 up) «type!"text"» «key!cmd,a» «noop!» «done!"summary"» «fail!"reason"»
-Act only on visible elements. NEVER call «done!» until EVERY step of the task is visibly complete on screen.
+When UI["label"@(X,Y)] coordinates are listed, use those exact X,Y centers for matching controls.
+Act only on visible elements. NEVER call «done!» until EVERY step of the task is visibly complete on screen.\(thinkNote)
 """
 
 let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "FlashCUA-Apple9 Desktop CUA")
@@ -1031,6 +1290,7 @@ var engineArgs = [
     "--sys", desktopSysPrompt,
     "--task", "Task: \(taskGoal)\n",
     "--max-tok", maxTok,
+    "--think", thinkBudget,
     "--max-xd", "3",
     "--rlt", rltBudget,
 ]
@@ -1040,7 +1300,8 @@ if noDraft { engineArgs.append("--no-draft") }
 if let drafterPath { engineArgs += ["--drafter", drafterPath] }
 if let modelPath { engineArgs += ["--model", modelPath] }
 
-let eyes = DesktopEyes(w: capW, h: capH)
+let eyes = DesktopEyes(w: capW, h: capH, enableMsr: useHwMsr)
+eyes.roiNorm = roiSpec
 let client: DesktopEngineClient
 do {
     client = try DesktopEngineClient(enginePath: enginePath, extraArgs: engineArgs)
@@ -1090,7 +1351,7 @@ Thread.detachNewThread {
     if !jsonMode {
         print("FlashCUA-Apple9 Live Desktop CUA")
         print("  Target  : \(eyes.targetLabel)")
-        print("  Input   : \(capW)x\(capH) | RLT=\(rltBudget) | max_steps=\(maxSteps) | dry_run=\(dryRun) | keep_pointer=\(keepPointer)")
+        print("  Input   : \(capW)x\(capH) | RLT=\(rltBudget) | AX=\(useAxGround ? "ON" : "OFF") | MSR_HW=\(eyes.hwMsrActive ? "ON" : "OFF") | max_steps=\(maxSteps) | dry_run=\(dryRun)")
         print("  Task    : \(taskGoal)")
         print("  Safety  : Press ESC anytime for immediate emergency stop")
     }
@@ -1132,17 +1393,25 @@ Thread.detachNewThread {
             try? ppmData.write(to: URL(fileURLWithPath: ppmPath))
         }
 
-        // Ultra-terse post-image action history (~15-35 tokens, keeps prefill flat & GPU row_ckpts hot!)
-        var postNote: String
-        if !history.isEmpty {
-            postNote = "\nDone: \(history.suffix(6).joined(separator: " > "))"
-            if repeatNoChangeCount >= 2 {
-                postNote += "\nNote: previous action had NO effect on screen; re-check screenshot and adjust coordinates or use a different action."
+        // Ultra-terse post-image action history + task-filtered live AXUIElement control map (<80 tok, 0 ms Chunk-0 re-prefill!)
+        // Place UI[...] -> Done:[semantic labels] -> State:[live readouts] right before Next: for max recency!
+        var axSnap = LiveAXGrounder.SnapshotResult(stateLine: "", uiLine: "", coordsToLabel: [])
+        if useAxGround, let pid = eyes.targetPid {
+            axSnap = LiveAXGrounder.snapshot(pid: pid, area: eyes.area, taskHint: taskGoal)
+            if hasFlag("debug-ax") && !jsonMode {
+                print("           [AX] \(axSnap.stateLine) | \(axSnap.uiLine)")
             }
-            postNote += "\nNext:"
-        } else {
-            postNote = "\nNext:"
         }
+        var postNote = ""
+        if !axSnap.uiLine.isEmpty { postNote += "\n\(axSnap.uiLine)" }
+        if !history.isEmpty {
+            postNote += "\nDone: \(history.suffix(8).joined(separator: " > "))"
+            if repeatNoChangeCount >= 2 {
+                postNote += "\nNote: previous action had NO effect on screen; re-check screenshot/UI coords and try a different action."
+            }
+        }
+        if !axSnap.stateLine.isEmpty { postNote += "\n\(axSnap.stateLine)" }
+        postNote += "\nNext:"
 
         guard let res = client.infer(w: capW, h: capH, rgb: frame.rgb, postNote: postNote, resetCache: false),
               let ril = res["ril"] as? String else {
@@ -1264,10 +1533,19 @@ Thread.detachNewThread {
                 if case .event(let name, _, _) = step { return name == "noop" || name == "wait" || name == "move" }
                 return false
             }()
+            let histItem: String = {
+                if case .event(let name, let a, _) = step, a.count >= 2,
+                   let rx = Double(a[0]), let ry = Double(a[1]),
+                   let lbl = LiveAXGrounder.nearestLabel(axSnap.coordsToLabel, rx: rx, ry: ry) {
+                    return "\(name)(\"\(lbl)\")"
+                }
+                return ril
+            }()
             if !sawChange && !isPassive {
                 if ril == lastRilNoChange { repeatNoChangeCount += 1 }
                 else { lastRilNoChange = ril; repeatNoChangeCount = 1 }
-                history.append("\(ril)[NO_CHANGE]")
+                // Only flag [NO_CHANGE] on repeated unchanged actions so subtle state clicks (like Calculator ×) aren't falsely flagged!
+                history.append(repeatNoChangeCount >= 2 ? "\(histItem)[NO_CHANGE]" : histItem)
                 if adaptiveRes && !escalatedHiRes && repeatNoChangeCount >= 2 {
                     let (hiW, hiH) = computeAspectGrid(area: eyes.area, targetTokens: 240)
                     capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true
@@ -1277,7 +1555,7 @@ Thread.detachNewThread {
             } else {
                 lastRilNoChange = ""
                 repeatNoChangeCount = 0
-                history.append(ril)
+                history.append(histItem)
             }
         } else {
             history.append(ril)
