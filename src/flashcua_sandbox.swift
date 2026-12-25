@@ -35,26 +35,13 @@ final class SandboxController: NSObject, NSWindowDelegate {
             height: h
         )
 
-        if background {
-            let panel = NSPanel(
-                contentRect: CGRect(x: 0, y: 0, width: w, height: h),
-                styleMask: [.titled, .closable, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false,
-                screen: targetScreen
-            )
-            panel.becomesKeyOnlyIfNeeded = true
-            panel.hidesOnDeactivate = false
-            window = panel
-        } else {
-            window = NSWindow(
-                contentRect: CGRect(x: 0, y: 0, width: w, height: h),
-                styleMask: [.titled, .closable, .miniaturizable],
-                backing: .buffered,
-                defer: false,
-                screen: targetScreen
-            )
-        }
+        window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: w, height: h),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false,
+            screen: targetScreen
+        )
         window.setFrameOrigin(rect.origin)
         window.title = "FlashCUA Desktop Sandbox"
         window.level = .normal

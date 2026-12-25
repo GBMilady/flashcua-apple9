@@ -200,7 +200,9 @@ final class DesktopHands {
     let checkAbort: () -> Bool
     static let mark: Int64 = 0x4C495645
 
-    private let src = CGEventSource(stateID: .hidSystemState)
+    // Use .privateState so Nei-chan's virtual keyboard/mouse modifier state is 100% isolated
+    // from the user's physical Shift/Cmd/Opt/Ctrl keys on Monitor #1!
+    private let src = CGEventSource(stateID: .privateState)
     private var at = CGPoint.zero
     private var heldKeys: [(String, CGKeyCode)] = []
     private var heldFlags: CGEventFlags = []
@@ -745,6 +747,8 @@ final class DesktopHands {
             if f.contains(.maskShift)     { parts.append("Shift") }
             parts.append(plain[0].uppercased())
             if backgroundKeysViaInterceptor(parts.joined(separator: "+"), pid: pid, wid: targetWindowID()) {
+                lastActionConfirmedByAX = true
+                lastActionStatusTag = "SHORTCUT_OK"
                 return
             }
         }
@@ -2017,7 +2021,7 @@ let roiSpec: (x: Int, y: Int, w: Int, h: Int)? = opt("roi").flatMap { s in
 let defaultEnginePath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("flashcua_engine").path
 let enginePath = opt("engine") ?? defaultEnginePath
 let rltBudget = explicitRlt ?? (adaptiveRes ? "32" : "48")
-let maxTok = opt("max-tok") ?? "64"
+let maxTok = opt("max-tok") ?? "96"
 let thinkBudget = opt("think") ?? "0"
 let baseThinkInt = Int(thinkBudget) ?? 0
 let autoThinkBudget = Int(opt("auto-think") ?? "0") ?? 0
@@ -2033,9 +2037,11 @@ let modelPath = opt("model") ?? ProcessInfo.processInfo.environment["FLASHCUA_MO
 
 let thinkNote = (baseThinkInt > 0 || autoThinkBudget > 0) ? "\nWhen <think> is open, keep it to 1 brief sentence checking current State vs Done, then close </think> and output «...»." : ""
 let desktopSysPrompt = """
-macOS desktop agent. Output ONLY ONE RIL command in « » per screenshot. No prose.
+macOS desktop agent. Output ONLY RIL inside « » per screenshot. No prose.
 Coords X,Y in 0..999 (0,0 top-left, 999,999 bottom-right).
 Commands: «click!X,Y» «double!X,Y» «right!X,Y» «middle!X,Y» «move!X,Y» «drag!X1,Y1,X2,Y2» «scroll!N,X,Y» (N<0 down, N>0 up) «type!"text"» «key!cmd,a» «zoom!X1,Y1,X2,Y2» «unzoom!» «noop!» «done!"summary"» «fail!"reason"»
+Chain deterministic same-screen actions with > for speed (up to 6 per turn), e.g. «click!X,Y>type!"text">key!Return», «click!X,Y>type!"text">key!cmd,a>key!cmd,b», or «click!X1,Y1>click!X2,Y2>click!X3,Y3».
+Stop a chain before actions needing visual feedback (folder open, Return output, scroll) and NEVER chain «done!» with earlier actions — verify the result on screen first, then call «done!» alone.
 Use «zoom!X1,Y1,X2,Y2» for tiny/unclear text or icons (hardware 2x-4x crisp upscale).
 When UI["label"@(X,Y)] coordinates are listed, use those exact X,Y centers for matching controls.
 Act only on visible elements. NEVER call «done!» until EVERY step of the task is visibly complete on screen.\(thinkNote)
@@ -2378,7 +2384,7 @@ Thread.detachNewThread {
             eyes.markPreActionBaseline()
         }
 
-        for step in parsed {
+        for step in parsed.prefix(8) {
             if AbortGuard.pollEsc() {
                 hands.letGo()
                 finalStatus = "aborted"
@@ -2387,6 +2393,8 @@ Thread.detachNewThread {
             }
             if case .event(let name, let args, _) = step {
                 if name == "done" {
+                    // Never allow unverified chained «action>...>done!» — require seeing the post-action frame first!
+                    if executedAny { break }
                     hands.letGo()
                     finalStatus = "done"
                     finalMessage = args.first ?? ""
@@ -2405,17 +2413,17 @@ Thread.detachNewThread {
                    let x2 = Double(args[2]), let y2 = Double(args[3]) {
                     // Compose nested zooms cleanly against current normalized zoom box
                     let baseZ = eyes.zoomNormRect ?? CGRect(x: 0, y: 0, width: 999, height: 999)
-                    let lx = min(max(min(x1, x2), 0), 999)
-                    let ly = min(max(min(y1, y2), 0), 999)
-                    let rx = min(max(max(x1, x2), 0), 999)
-                    let ry = min(max(max(y1, y2), 0), 999)
-                    let bw = max(80.0, rx - lx)
-                    let bh = max(80.0, ry - ly)
+                    let lx = min(max(min(x1, x2), 0), 919)
+                    let ly = min(max(min(y1, y2), 0), 919)
+                    let rx = min(max(max(x1, x2), lx + 80), 999)
+                    let ry = min(max(max(y1, y2), ly + 80), 999)
+                    let bw = rx - lx
+                    let bh = ry - ly
                     let nextZ = CGRect(
                         x: baseZ.minX + (lx / 999.0) * baseZ.width,
                         y: baseZ.minY + (ly / 999.0) * baseZ.height,
-                        width: min(999.0 - baseZ.minX, (bw / 999.0) * baseZ.width),
-                        height: min(999.0 - baseZ.minY, (bh / 999.0) * baseZ.height)
+                        width: min(999.0 - (baseZ.minX + (lx / 999.0) * baseZ.width), (bw / 999.0) * baseZ.width),
+                        height: min(999.0 - (baseZ.minY + (ly / 999.0) * baseZ.height), (bh / 999.0) * baseZ.height)
                     )
                     eyes.setZoomNormRect(nextZ)
                     needCacheReset = true
@@ -2453,7 +2461,15 @@ Thread.detachNewThread {
             if !dryRun {
                 hands.perform(step)
                 executedAny = true
-                if parsed.count > 1 { usleep(35_000) }
+                if parsed.count > 1 {
+                    // Give AppKit/Calculator/TextEdit/Terminal enough settle room between chained > micro-actions
+                    let gapUs: UInt32 = {
+                        if case .text(_) = step { return 90_000 }
+                        if case .event(let n, _, _) = step, n == "key" { return 90_000 }
+                        return 65_000
+                    }()
+                    usleep(gapUs)
+                }
             } else {
                 hands.perform(step) // Dry-run fairy orb aim preview
             }

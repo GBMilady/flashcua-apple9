@@ -283,9 +283,11 @@ case "open":
     let existingPID = existingApp?.processIdentifier
     let beforeWids: Set<CGWindowID> = existingPID.map { Set(cgWindows(for: $0).map { $0.id }) } ?? []
     let beforeAxCount = existingPID.map { axWindows(for: $0).count } ?? 0
+    let bgMode = hasFlag("background")
+    let prevFront = bgMode ? NSWorkspace.shared.frontmostApplication : nil
 
     let cfg = NSWorkspace.OpenConfiguration()
-    cfg.activates = !hasFlag("background")
+    cfg.activates = !bgMode
     cfg.createsNewApplicationInstance = hasFlag("new")
 
     let sem = DispatchSemaphore(value: 0)
@@ -322,15 +324,22 @@ case "open":
         exit(1)
     }
 
-    // If app was already running without --arg and didn't spawn a new window, trigger Cmd+N cleanly via PID if --new-window is set
+    // If app was already running without --arg and didn't spawn a new window, trigger Cmd+N strictly via
+    // isolated privateState postToPid(pid) — NEVER .cghidEventTap (which would leak Cmd+N into user's frontmost app)!
     if hasFlag("new-window") {
         usleep(250_000)
         if axWindows(for: pid).count <= beforeAxCount {
-            let src = CGEventSource(stateID: .hidSystemState)
+            let src = CGEventSource(stateID: .privateState)
+            if let act = NSEvent.otherEvent(with: .appKitDefined, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil, subtype: 1, data1: 0, data2: 0)?.cgEvent {
+                act.postToPid(pid); usleep(15_000)
+            }
             if let kd = CGEvent(keyboardEventSource: src, virtualKey: 45, keyDown: true),
                let ku = CGEvent(keyboardEventSource: src, virtualKey: 45, keyDown: false) { // 'n' = 45
                 kd.flags = .maskCommand; ku.flags = .maskCommand
-                kd.post(tap: .cghidEventTap); usleep(10_000); ku.post(tap: .cghidEventTap)
+                kd.postToPid(pid); usleep(12_000); ku.postToPid(pid)
+            }
+            if let deact = NSEvent.otherEvent(with: .appKitDefined, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil, subtype: 2, data1: 0, data2: 0)?.cgEvent {
+                usleep(15_000); deact.postToPid(pid)
             }
         }
     }
@@ -369,6 +378,12 @@ case "open":
             setAxPoint(win, CGPoint(x: x, y: y))
             usleep(120_000)
         }
+    }
+
+    // Immediately restore user's frontmost app if macOS cold-launch self-activation grabbed focus in --background mode!
+    if bgMode, let pf = prevFront, pf.processIdentifier != pid,
+       NSWorkspace.shared.frontmostApplication?.processIdentifier != pf.processIdentifier {
+        pf.activate(options: [])
     }
 
     let nearPt = (xOpt != nil && yOpt != nil) ? CGPoint(x: xOpt!, y: yOpt!) : nil
