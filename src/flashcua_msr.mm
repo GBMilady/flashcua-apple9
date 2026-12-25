@@ -185,8 +185,19 @@ extern "C" int fcua_msr_crop_scale_bgra_to_rgb_and_hist(
         // Engage MSR_ASE_CORE (0x09b) DirectionalScalingEnable when upscaling (MinAseSource >= 32)
         const bool want_ase = (dst_w > src_w || dst_h > src_h) && src_w >= 32 && src_h >= 32;
         const bool want_hist = (out_hist384 != nullptr && ctx->fn_get_hist != nullptr);
+        // Probe 55 silicon law (MMIO 0x480, 14.46 dB PSNR delta, 0.00 ms / 0.00 W overhead):
+        // Default macOS MSR scales RGB in pseudo-linear light space, washing 1px dark-on-light UI text
+        // from coded 127 up to 187. DisablePseudoLinearScaling=@YES gives exact coded-value averaging
+        // matching PyTorch/PIL VLM preprocessors (set FLASHCUA_MSR_PSEUDOLINEAR=1 to A/B compare).
+        static const bool disable_pseudo_linear = []() {
+            const char * env = std::getenv("FLASHCUA_MSR_PSEUDOLINEAR");
+            return !(env && env[0] == '1');
+        }();
 
-        NSMutableDictionary * opts = [NSMutableDictionary dictionaryWithCapacity:8];
+        NSMutableDictionary * opts = [NSMutableDictionary dictionaryWithCapacity:10];
+        if (disable_pseudo_linear) {
+            opts[@"DisablePseudoLinearScaling"] = @YES;
+        }
         if (want_ase) {
             opts[@"DirectionalScalingEnable"] = @YES;
         }
