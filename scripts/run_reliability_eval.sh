@@ -101,7 +101,7 @@ for t in $(seq 1 "$TRIALS"); do
   # 1. Monitor #2 AppKit Sandbox (strict OS callback verification)
   LOGF="$ROOT/results/logs/sandbox_t${t}.log"
   SBLOG="$ROOT/results/logs/sandbox_app_t${t}.log"
-  ./bin/flashcua_sandbox > "$SBLOG" 2>&1 &
+  ./bin/flashcua_sandbox --background > "$SBLOG" 2>&1 &
   SB_PID=$!
   sleep 1.1
   run_with_timeout "$TRIAL_TIMEOUT_S" ./scripts/run_desktop.sh \
@@ -118,7 +118,7 @@ for t in $(seq 1 "$TRIALS"); do
 
   # 2. Apple Calculator (autonomous multi-step, zero answer leakage, zero hand-authored --plan)
   LOGF="$ROOT/results/logs/calc_t${t}.log"
-  INFO="$(./bin/flashcua_ax open Calculator --x 300 --y -860 || true)"
+  INFO="$(./bin/flashcua_ax open Calculator --background --x 300 --y -860 || true)"
   WID="$(extract_wid "$INFO")"
   PASS=0; DETAIL="open_failed"
   if [[ -n "$WID" ]]; then
@@ -145,7 +145,7 @@ for t in $(seq 1 "$TRIALS"); do
   mkdir -p /tmp/flashcua_finder_test/alpha /tmp/flashcua_finder_test/beta /tmp/flashcua_finder_test/nei-chan-target
   FNAME="FOUND_ME_${t}42.txt"
   echo "NEI_CHAN_WAS_HERE_${t}" > "/tmp/flashcua_finder_test/nei-chan-target/${FNAME}"
-  INFO="$(./bin/flashcua_ax open Finder --arg /tmp/flashcua_finder_test --x 140 --y -960 --w 940 --h 660 || true)"
+  INFO="$(./bin/flashcua_ax open Finder --background --arg /tmp/flashcua_finder_test --x 140 --y -960 --w 940 --h 660 || true)"
   WID="$(extract_wid "$INFO")"
   PASS=0; DETAIL="open_failed"
   if [[ -n "$WID" ]]; then
@@ -171,7 +171,7 @@ for t in $(seq 1 "$TRIALS"); do
   LOGF="$ROOT/results/logs/textedit_t${t}.log"
   RTF_FILE="/tmp/flashcua_textedit_test_${t}.rtf"
   printf '{\\rtf1\\ansi\\deff0 }' > "$RTF_FILE"
-  INFO="$(./bin/flashcua_ax open TextEdit --arg "$RTF_FILE" --x 140 --y -960 --w 900 --h 620 || true)"
+  INFO="$(./bin/flashcua_ax open TextEdit --background --arg "$RTF_FILE" --x 140 --y -960 --w 900 --h 620 || true)"
   WID="$(extract_wid "$INFO")"
   PASS=0; DETAIL="open_failed"
   if [[ -n "$WID" ]]; then
@@ -196,7 +196,7 @@ for t in $(seq 1 "$TRIALS"); do
   # 5. Apple Terminal (Fresh window + per-trial computed arithmetic nonce — impossible to match from typed command!)
   LOGF="$ROOT/results/logs/terminal_t${t}.log"
   EXPECTED_NUM=$((193 * 37 + t))
-  INFO="$(./bin/flashcua_ax open Terminal --arg /tmp --new-window --x 140 --y -960 --w 940 --h 620 || true)"
+  INFO="$(./bin/flashcua_ax open Terminal --background --arg /tmp --new-window --x 140 --y -960 --w 940 --h 620 || true)"
   WID="$(extract_wid "$INFO")"
   PASS=0; DETAIL="open_failed"
   if [[ -n "$WID" ]]; then
@@ -229,7 +229,7 @@ for t in $(seq 1 "$TRIALS"); do
 <div class="target" id="secret">SECRET TOKEN: ${NONCE}</div>
 </body></html>
 EOF
-  INFO="$(./bin/flashcua_ax open Safari --arg "file://${HTML_FILE}" --x 140 --y -1000 --w 1100 --h 760 || true)"
+  INFO="$(./bin/flashcua_ax open Safari --background --arg "file://${HTML_FILE}" --x 140 --y -1000 --w 1100 --h 760 || true)"
   WID="$(extract_wid "$INFO")"
   PASS=0; DETAIL="open_failed"
   if [[ -n "$WID" ]]; then

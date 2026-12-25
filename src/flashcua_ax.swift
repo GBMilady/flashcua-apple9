@@ -285,7 +285,7 @@ case "open":
     let beforeAxCount = existingPID.map { axWindows(for: $0).count } ?? 0
 
     let cfg = NSWorkspace.OpenConfiguration()
-    cfg.activates = true
+    cfg.activates = !hasFlag("background")
     cfg.createsNewApplicationInstance = hasFlag("new")
 
     let sem = DispatchSemaphore(value: 0)

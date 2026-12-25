@@ -130,9 +130,11 @@ final class SandboxController: NSObject, NSWindowDelegate {
         fflush(stdout)
     }
 
-    func show() {
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+    func show(background: Bool) {
+        if !background {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
         window.orderFrontRegardless()
         print("[sandbox] READY windowID=\(window.windowNumber) frame=(\(Int(window.frame.minX)),\(Int(window.frame.minY)) \(Int(window.frame.width))x\(Int(window.frame.height)))")
         fflush(stdout)
@@ -145,7 +147,8 @@ final class SandboxController: NSObject, NSWindowDelegate {
 
 setvbuf(stdout, nil, _IOLBF, 0)
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+let bgMode = CommandLine.arguments.contains("--background")
+app.setActivationPolicy(bgMode ? .accessory : .regular)
 let ctrl = SandboxController()
-ctrl.show()
+ctrl.show(background: bgMode)
 app.run()

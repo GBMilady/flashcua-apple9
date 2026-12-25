@@ -39,6 +39,27 @@ int fcua_msr_scale_bgra_to_rgb_and_hist(
     bool *         out_used_ase
 );
 
+// Hardware foveated crop + MSR_ASE_CORE 0.0-LSB anti-ringing upscale from a sub-rectangle
+// (crop_x, crop_y, crop_w, crop_h in src_surface pixels; crop_w/crop_h <= 0 => full source)
+// into dst_w x dst_h RGB24 + optional post-scaler IosaColorManager 3x128-bin ROI histogram.
+int fcua_msr_crop_scale_bgra_to_rgb_and_hist(
+    fcua_msr_ctx * ctx,
+    IOSurfaceRef   src_surface,
+    int            crop_x,
+    int            crop_y,
+    int            crop_w,
+    int            crop_h,
+    int            dst_w,
+    int            dst_h,
+    int            roi_x,
+    int            roi_y,
+    int            roi_w,
+    int            roi_h,
+    uint8_t *      out_rgb,
+    uint32_t *     out_hist384,
+    bool *         out_used_ase
+);
+
 // Compute exact L1 pixel-count delta between two 3x128-bin hardware histograms (0.1 us CPU!).
 uint64_t fcua_msr_hist_l1_diff(const uint32_t * hist_a384, const uint32_t * hist_b384);
 

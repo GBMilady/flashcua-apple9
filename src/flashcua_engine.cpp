@@ -550,7 +550,7 @@ public:
             auto t5 = common_tokenize(vocab, "\"", false, false);
             if (t5.size() == 1) tok_quote = t5[0];
             close_think_tokens = common_tokenize(vocab, "</think>\n\n«", false, true);
-            for (const char * v : { "click", "right", "middle", "double", "double_click", "triple", "move", "drag", "scroll", "mousedown", "mouseup", "key", "keydown", "keyup", "type", "noop", "wait", "answer", "done", "fail", "clear" }) {
+            for (const char * v : { "click", "right", "middle", "double", "double_click", "triple", "move", "drag", "scroll", "mousedown", "mouseup", "key", "keydown", "keyup", "type", "zoom", "unzoom", "noop", "wait", "answer", "done", "fail", "clear" }) {
                 auto tv = common_tokenize(vocab, v, false, false);
                 if (tv.size() == 1) verb_tokens.push_back(tv[0]);
             }
@@ -558,7 +558,7 @@ public:
                 auto tv = common_tokenize(vocab, v, false, false);
                 if (tv.size() == 1) quoted_verb_tokens.push_back(tv[0]);
             }
-            for (const char * v : { "noop", "wait", "clear" }) {
+            for (const char * v : { "noop", "wait", "clear", "unzoom" }) {
                 auto tv = common_tokenize(vocab, v, false, false);
                 if (tv.size() == 1) zero_verb_tokens.push_back(tv[0]);
             }

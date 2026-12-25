@@ -115,7 +115,7 @@ struct RilReader {
                 name = name.trimmingCharacters(in: .whitespacesAndNewlines)
             } else if c == "»" {
                 let n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if ["noop", "wait", "done", "fail", "clear"].contains(n) {
+                if ["noop", "wait", "done", "fail", "clear", "unzoom"].contains(n) {
                     out.append(.event(n, [], []))
                 } else if !n.isEmpty {
                     out.append(.bad(n))
@@ -189,11 +189,14 @@ struct RilReader {
 
 final class DesktopHands {
     let area: () -> CGRect
+    let activeRect: () -> CGRect
+    let targetWindowID: () -> CGWindowID?
     var units = (999.0, 999.0)
     let targetPid: pid_t?
-    let postToPidOnly: Bool
+    let backgroundMode: Bool
     let dry: Bool
     let keepPointer: Bool
+    let showCursor: Bool
     let checkAbort: () -> Bool
     static let mark: Int64 = 0x4C495645
 
@@ -202,13 +205,26 @@ final class DesktopHands {
     private var heldKeys: [(String, CGKeyCode)] = []
     private var heldFlags: CGEventFlags = []
     private var mouseHeld = false
+    private var lastHitEl: AXUIElement? = nil
+    private(set) var lastActionHitSummary: String = ""
 
-    init(area: @escaping () -> CGRect, targetPid: pid_t? = nil, postToPidOnly: Bool = false, dry: Bool = false, keepPointer: Bool = false, checkAbort: @escaping () -> Bool = { false }) {
+    init(area: @escaping () -> CGRect,
+         activeRect: (() -> CGRect)? = nil,
+         targetPid: pid_t? = nil,
+         targetWindowID: @escaping () -> CGWindowID? = { nil },
+         backgroundMode: Bool = false,
+         dry: Bool = false,
+         keepPointer: Bool = false,
+         showCursor: Bool = true,
+         checkAbort: @escaping () -> Bool = { false }) {
         self.area = area
+        self.activeRect = activeRect ?? area
         self.targetPid = targetPid
-        self.postToPidOnly = postToPidOnly
+        self.targetWindowID = targetWindowID
+        self.backgroundMode = backgroundMode && (targetPid != nil)
         self.dry = dry
-        self.keepPointer = keepPointer
+        self.keepPointer = keepPointer && !self.backgroundMode
+        self.showCursor = showCursor
         self.checkAbort = checkAbort
         let r = area()
         self.at = CGPoint(x: r.midX, y: r.midY)
@@ -225,7 +241,8 @@ final class DesktopHands {
     }
 
     private func warpIfNeeded(_ p: CGPoint) {
-        if !postToPidOnly {
+        // NEVER touch the user's real hardware cursor when running in zero-interference background mode!
+        if !backgroundMode {
             CGWarpMouseCursorPosition(p)
             CGAssociateMouseAndMouseCursorPosition(1)
         }
@@ -246,7 +263,7 @@ final class DesktopHands {
         switch n {
         case "click", "right": return a.isEmpty ? nil : numbers(2...2, "X,Y")
         case "middle", "double", "double_click", "triple", "move": return numbers(2...2, "X,Y")
-        case "drag": return numbers(4...4, "X1,Y1,X2,Y2")
+        case "drag", "zoom": return numbers(4...4, "X1,Y1,X2,Y2")
         case "scroll": return (a.count == 1 || a.count == 3) ? numbers(1...3, "N or N,X,Y") : "scroll takes N or N,X,Y"
         case "key", "keydown":
             let expanded = expandKeyArgs(a)
@@ -258,7 +275,7 @@ final class DesktopHands {
                 modifiers[$0.lowercased()] == nil && codes[$0.lowercased()] == nil && character($0) == nil
             }.map { "unknown key \($0)" }
         case "mousedown", "mouseup": return a.isEmpty ? nil : numbers(2...2, "X,Y")
-        case "type", "answer", "pause", "noop", "wait", "done", "fail", "clear": return nil
+        case "type", "answer", "pause", "noop", "wait", "done", "fail", "clear", "unzoom": return nil
         default: return "unknown RIL event \(n)"
         }
     }
@@ -272,23 +289,32 @@ final class DesktopHands {
             if let p = mappedPoint(a, 0), ["click", "right", "middle", "double", "double_click", "triple", "move", "mousedown", "mouseup"].contains(n) {
                 return "\(n)@(\(Int(p.x.rounded())),\(Int(p.y.rounded())))\(modStr)"
             }
-            if n == "drag", let p0 = mappedPoint(a, 0), let p1 = mappedPoint(a, 2) {
-                return "drag(\(Int(p0.x.rounded())),\(Int(p0.y.rounded())) -> \(Int(p1.x.rounded())),\(Int(p1.y.rounded())))\(modStr)"
+            if (n == "drag" || n == "zoom"), let p0 = mappedPoint(a, 0), let p1 = mappedPoint(a, 2) {
+                return "\(n)(\(Int(p0.x.rounded())),\(Int(p0.y.rounded())) -> \(Int(p1.x.rounded())),\(Int(p1.y.rounded())))\(modStr)"
             }
             return "\(n)(\(a.joined(separator: ",")))\(modStr)"
         }
     }
 
     func perform(_ s: RilStep) {
-        if dry { return }
+        lastActionHitSummary = ""
+        if dry {
+            // Still animate Fairy Orb preview in --dry-run so user can visually inspect Nei-chan's aim!
+            if showCursor, case .event(let name, let a, _) = s, let p = mappedPoint(a, 0) {
+                FairyCursorOverlay.shared.moveTo(p)
+                if name == "click" { FairyCursorOverlay.shared.clickBurst(at: p, style: .left) }
+            }
+            return
+        }
         switch s {
         case .text(let t):
+            if showCursor { FairyCursorOverlay.shared.typingPulse(at: at) }
             ensureTargetFocused()
             typeUnicode(t)
         case .bad:
             break
         case .event(let name, let a, let held):
-            let savedCursor = (keepPointer && !mouseHeld) ? CGEvent(source: nil)?.location : nil
+            let savedCursor = (keepPointer && !backgroundMode && !mouseHeld) ? CGEvent(source: nil)?.location : nil
             let f = flags(held).union(heldFlags)
             let body = { self.act(name, a, f) }
             if !held.isEmpty && name != "key" {
@@ -296,7 +322,7 @@ final class DesktopHands {
             } else {
                 body()
             }
-            if let savedCursor, !mouseHeld,
+            if let savedCursor, !backgroundMode, !mouseHeld,
                ["click", "right", "middle", "double", "double_click", "triple", "drag", "scroll", "mouseup"].contains(name) {
                 let settleUs: UInt32 = (name == "double" || name == "double_click" || name == "triple") ? 110_000 : 55_000
                 usleep(settleUs)
@@ -315,7 +341,7 @@ final class DesktopHands {
     }
 
     private func ensureTargetFocused() {
-        guard let pid = targetPid, !postToPidOnly else { return }
+        guard let pid = targetPid, !backgroundMode else { return }
         DispatchQueue.main.sync {
             if let app = NSRunningApplication(processIdentifier: pid), !app.isActive {
                 app.activate(options: [])
@@ -327,7 +353,14 @@ final class DesktopHands {
     private func post(_ e: CGEvent?) {
         guard let e else { return }
         e.setIntegerValueField(.eventSourceUserData, value: DesktopHands.mark)
-        if postToPidOnly, let pid = targetPid {
+        if backgroundMode, let pid = targetPid {
+            // Window-stamped background delivery: NEVER steals user focus or moves hardware cursor!
+            if let wid = targetWindowID() {
+                let w64 = Int64(wid)
+                if let f91 = CGEventField(rawValue: 91) { e.setIntegerValueField(f91, value: w64) }
+                if let f92 = CGEventField(rawValue: 92) { e.setIntegerValueField(f92, value: w64) }
+                if let f51 = CGEventField(rawValue: 51) { e.setIntegerValueField(f51, value: w64) }
+            }
             e.postToPid(pid)
         } else {
             e.post(tap: .cghidEventTap)
@@ -336,13 +369,13 @@ final class DesktopHands {
 
     private func gap(_ ms: Double) { usleep(UInt32(ms * 1000)) }
 
-    private func mappedPoint(_ a: [String], _ i: Int) -> CGPoint? {
+    func mappedPoint(_ a: [String], _ i: Int) -> CGPoint? {
         guard a.count >= i + 2, let x = Double(a[i]), let y = Double(a[i + 1]) else { return nil }
-        let r = area()
-        // Strictly clamp to the captured target rect so clicks can NEVER escape bounds!
+        // Maps 0..999 cleanly through activeRect() (zoomed sub-rect if «zoom!...» active, else full window rect)!
+        let r = activeRect()
         let cx = r.minX + min(max(x, 0), units.0) / units.0 * max(1.0, r.width - 1.0)
         let cy = r.minY + min(max(y, 0), units.1) / units.1 * max(1.0, r.height - 1.0)
-        return CGPoint(x: cx, y: cy)
+        return clampToArea(CGPoint(x: cx, y: cy))
     }
 
     private func mouse(_ t: CGEventType, _ b: CGMouseButton = .left, _ n: Int64 = 1, _ f: CGEventFlags = []) {
@@ -362,6 +395,36 @@ final class DesktopHands {
         } else {
             at = clampToArea(at)
         }
+        if showCursor {
+            let style: FairyCursorOverlay.ClickStyle = (b == .right) ? .right : (n >= 2 ? .doubleClick : .left)
+            FairyCursorOverlay.shared.clickBurst(at: at, style: style)
+        }
+
+        // Closed-loop AX hit-test at exact target coordinates; in backgroundMode, press native AX buttons/
+        // checkboxes/menu-items directly via AXPress (zero focus steal, zero hardware cursor interference!).
+        if let pid = targetPid {
+            let preHit = LiveAXGrounder.hitTest(pid: pid, point: at)
+            if let hit = preHit {
+                lastHitEl = hit.element
+                lastActionHitSummary = hit.shortSummary
+                if backgroundMode && b == .left && n == 1 && f.isEmpty {
+                    let axPressRoles: Set<String> = [
+                        "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem",
+                        "AXTab", "AXDisclosureTriangle", "AXLink"
+                    ]
+                    if axPressRoles.contains(hit.role) && hit.actions.contains(kAXPressAction) {
+                        if AXUIElementPerformAction(hit.element, kAXPressAction as CFString) == .success {
+                            return
+                        }
+                    }
+                    // For text inputs in background mode, also focus the AX element directly before window-stamped click
+                    if ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(hit.role) {
+                        AXUIElementSetAttributeValue(hit.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                    }
+                }
+            }
+        }
+
         warpIfNeeded(at)
         mouse(.mouseMoved, .left, 0, f)
         gap(10)
@@ -383,19 +446,27 @@ final class DesktopHands {
         case "triple":       click(mappedPoint(a, 0), .left, 3, f)
         case "move":
             if let p = mappedPoint(a, 0) {
+                if showCursor { FairyCursorOverlay.shared.moveTo(p) }
                 if mouseHeld { glide(p, f) } else { at = p; warpIfNeeded(p); mouse(.mouseMoved, .left, 0, f) }
             }
         case "mousedown":
             at = mappedPoint(a, 0) ?? clampToArea(at)
+            if showCursor { FairyCursorOverlay.shared.moveTo(at) }
             warpIfNeeded(at); mouse(.mouseMoved, .left, 0, f); gap(4)
             mouse(.leftMouseDown, .left, 1, f)
             mouseHeld = true
         case "mouseup":
-            if let p = mappedPoint(a, 0) { glide(p, f) } else { at = clampToArea(at) }
+            if let p = mappedPoint(a, 0) {
+                if showCursor { FairyCursorOverlay.shared.moveTo(p) }
+                glide(p, f)
+            } else {
+                at = clampToArea(at)
+            }
             mouse(.leftMouseUp, .left, 1, f)
             mouseHeld = false
         case "drag":
             guard let p = mappedPoint(a, 0), let to = mappedPoint(a, 2) else { return }
+            if showCursor { FairyCursorOverlay.shared.dragArc(from: p, to: to) }
             at = p; warpIfNeeded(p); mouse(.mouseMoved, .left, 0, f); gap(5)
             mouse(.leftMouseDown, .left, 1, f); gap(12)
             for k in 1...12 {
@@ -411,6 +482,7 @@ final class DesktopHands {
         case "scroll":
             guard let n = a.first.flatMap(Double.init) else { return }
             at = mappedPoint(a, 1) ?? clampToArea(at)
+            if showCursor { FairyCursorOverlay.shared.moveTo(at, duration: 0.12) }
             warpIfNeeded(at); mouse(.mouseMoved, .left, 0, f); gap(4)
             let lines = Int32(min(max(n * 3.0, -300.0), 300.0))
             let e = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0)
@@ -419,10 +491,12 @@ final class DesktopHands {
             post(e)
         case "type":
             if !a.isEmpty {
+                if showCursor { FairyCursorOverlay.shared.typingPulse(at: at) }
                 ensureTargetFocused()
                 typeUnicode(a.joined(separator: ","))
             }
         case "key":
+            if showCursor { FairyCursorOverlay.shared.typingPulse(at: at) }
             ensureTargetFocused()
             press(DesktopHands.expandKeyArgs(a))
         case "keydown":
@@ -438,6 +512,13 @@ final class DesktopHands {
     }
 
     private func typeUnicode(_ t: String) {
+        // In background mode, try zero-focus-steal AXSelectedText insertion into AppKit/WebKit text fields
+        // (skipped for Terminal/shell so zsh receives real keystrokes via postToPid!).
+        if backgroundMode, let pid = targetPid {
+            if LiveAXGrounder.insertTextViaAX(pid: pid, fallbackEl: lastHitEl, text: t) {
+                return
+            }
+        }
         for (idx, line) in t.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
             if checkAbort() { return }
             if idx > 0 { tap(CGKeyCode(kVK_Return), []) }
@@ -556,6 +637,14 @@ final class DesktopHands {
         let hasShortcutMod = !f.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
         let plain = k.filter { DesktopHands.modifiers[$0.lowercased()] == nil }
         for x in plain {
+            // In zero-interference background mode, dispatch ⌘ shortcuts directly through the target app's
+            // AXMenuBar (AXMenuItemCmdChar + AXMenuItemCmdModifiers -> AXPress) so Edit->Select All /
+            // Format->Bold / Copy / Paste / Undo execute cleanly on Monitor #2 with ZERO focus steal!
+            if backgroundMode, let pid = targetPid, f.contains(.maskCommand), x.count == 1 {
+                if LiveAXGrounder.invokeMenuShortcut(pid: pid, keyChar: x, flags: f) {
+                    continue
+                }
+            }
             if let c = DesktopHands.codes[x.lowercased()] {
                 tap(c, f)
             } else if hasShortcutMod && x.count == 1 && (x.first?.isLetter ?? false),
@@ -686,6 +775,112 @@ final class LiveAXGrounder {
         return ""
     }
 
+    struct HitInfo {
+        let element: AXUIElement
+        let role: String
+        let label: String
+        let value: String
+        let focused: Bool
+        let actions: Set<String>
+        var shortSummary: String {
+            let lbl = label.isEmpty ? role : "\(role):\"\(label)\""
+            if !value.isEmpty && value.count <= 20 && value != label {
+                return "\(lbl)[val=\(value)]"
+            }
+            return lbl
+        }
+    }
+
+    static func hitTest(pid: pid_t, point: CGPoint) -> HitInfo? {
+        guard AXIsProcessTrusted() else { return nil }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.15)
+        var outEl: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(appEl, Float(point.x), Float(point.y), &outEl)
+        guard err == .success, let el = outEl else { return nil }
+        let role = str(el, kAXRoleAttribute)
+        var label = str(el, kAXTitleAttribute)
+        if label.isEmpty { label = str(el, "AXFilename") }
+        if label.isEmpty { label = str(el, kAXDescriptionAttribute) }
+        if label.isEmpty { label = str(el, "AXPlaceholderValue") }
+        if label.count > 26 { label = String(label.prefix(26)) }
+        let valAny = attr(el, kAXValueAttribute)
+        let valStr: String = {
+            if let s = valAny as? String { return s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let n = valAny as? NSNumber { return n.stringValue }
+            return ""
+        }()
+        let focused = (attr(el, kAXFocusedAttribute) as? Bool) ?? false
+        var actArr: CFArray?
+        var actions: Set<String> = []
+        if AXUIElementCopyActionNames(el, &actArr) == .success, let list = actArr as? [String] {
+            actions = Set(list)
+        }
+        return HitInfo(element: el, role: role, label: label, value: String(valStr.prefix(32)), focused: focused, actions: actions)
+    }
+
+    static func insertTextViaAX(pid: pid_t, fallbackEl: AXUIElement?, text: String) -> Bool {
+        guard AXIsProcessTrusted(), !text.contains("\n") else { return false }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.15)
+        var target: AXUIElement? = nil
+        if let f = attr(appEl, kAXFocusedUIElementAttribute) {
+            target = (f as! AXUIElement)
+        } else {
+            target = fallbackEl
+        }
+        guard let el = target else { return false }
+        let role = str(el, kAXRoleAttribute)
+        guard ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(role) else { return false }
+        let desc = str(el, kAXDescriptionAttribute).lowercased()
+        if desc == "shell" || desc.contains("terminal") { return false } // Always deliver real keystrokes to shells
+        // AXSelectedTextAttribute inserts cleanly at the caret in background AppKit/WebKit fields with zero focus steal!
+        if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
+            return true
+        }
+        return false
+    }
+
+    static func invokeMenuShortcut(pid: pid_t, keyChar: String, flags: CGEventFlags) -> Bool {
+        guard AXIsProcessTrusted(), flags.contains(.maskCommand), keyChar.count == 1 else { return false }
+        let wantChar = keyChar.uppercased()
+        var wantMod = 0
+        if flags.contains(.maskShift)     { wantMod |= 1 }
+        if flags.contains(.maskAlternate) { wantMod |= 2 }
+        if flags.contains(.maskControl)   { wantMod |= 4 }
+
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.20)
+        guard let mb = attr(appEl, kAXMenuBarAttribute) else { return false }
+        let menuBar = (mb as! AXUIElement)
+
+        var queue: [(el: AXUIElement, depth: Int)] = [(menuBar, 0)]
+        var head = 0
+        var visited = 0
+        while head < queue.count && visited < 800 {
+            let cur = queue[head]; head += 1
+            if cur.depth > 5 { continue }
+            visited += 1
+            let role = str(cur.el, kAXRoleAttribute)
+            if role == "AXMenuItem" {
+                let cmdChar = str(cur.el, "AXMenuItemCmdChar").uppercased()
+                if cmdChar == wantChar {
+                    let cmdMod = (attr(cur.el, "AXMenuItemCmdModifiers") as? NSNumber)?.intValue ?? 0
+                    let enabled = (attr(cur.el, kAXEnabledAttribute) as? Bool) ?? true
+                    if enabled && cmdMod == wantMod {
+                        if AXUIElementPerformAction(cur.el, kAXPressAction as CFString) == .success {
+                            return true
+                        }
+                    }
+                }
+            }
+            if let ch = attr(cur.el, kAXChildrenAttribute) as? [AXUIElement] {
+                for c in ch { queue.append((c, cur.depth + 1)) }
+            }
+        }
+        return false
+    }
+
     struct LabelTarget {
         let x: Int
         let y: Int
@@ -701,7 +896,7 @@ final class LiveAXGrounder {
         let coordsToLabel: [LabelTarget]
     }
 
-    static func snapshot(pid: pid_t, area: CGRect, taskHint: String = "", maxItems: Int = 18, checkAbort: () -> Bool = { false }) -> SnapshotResult {
+    static func snapshot(pid: pid_t, area: CGRect, zoomRect: CGRect? = nil, taskHint: String = "", maxItems: Int = 18, checkAbort: () -> Bool = { false }) -> SnapshotResult {
         let empty = SnapshotResult(stateLine: "", shortState: "", uiLine: "", liveFrame: nil, coordsToLabel: [])
         guard AXIsProcessTrusted(), area.width > 10, area.height > 10 else { return empty }
         let appEl = AXUIElementCreateApplication(pid)
@@ -724,7 +919,8 @@ final class LiveAXGrounder {
                 }
             }
         }
-        let effArea = bestRect ?? area
+        // When foveated «zoom!...» is active, project AX controls into zoomed 0..999 coordinates!
+        let effArea = zoomRect ?? (bestRect ?? area)
 
         // Tokenize task keywords for relevance scoring (keeps AX suffix compact <80 tokens!)
         let stopWords: Set<String> = ["the", "and", "for", "with", "that", "this", "from", "into", "then", "once", "until", "click", "double", "type", "press", "using", "output", "call", "wait", "your", "when", "what", "visible", "screen", "window", "button", "buttons", "field", "input", "area", "scroll", "down", "inside", "named", "exact", "show", "shown", "page", "command"]
@@ -758,8 +954,27 @@ final class LiveAXGrounder {
             "share", "new tab", "show tab overview"
         ]
 
-        // Breadth-first traversal so deep sidebars/DOM headers NEVER starve the main content pane!
-        var queue: [(el: AXUIElement, depth: Int, inWeb: Bool)] = [(bestWin, 0, false)]
+        // Breadth-first traversal including open AXSheets, overlapping floating dialogs/popovers,
+        // and open AXMenus (right-click context menus & popup dropdowns!) so modal/menu items are grounded!
+        var queue: [(el: AXUIElement, depth: Int, inWeb: Bool, bonus: Int)] = [(bestWin, 0, false, 0)]
+        if let sheets = attr(bestWin, "AXSheets") as? [AXUIElement] {
+            for sh in sheets { queue.append((sh, 1, false, 8)) }
+        }
+        for w in wins {
+            let sub = str(w, kAXSubroleAttribute)
+            if sub == "AXDialog" || sub == "AXSystemDialog" || sub == "AXFloatingWindow" || sub == "AXSheet" {
+                if let p = pt(w, kAXPositionAttribute), let s = sz(w, kAXSizeAttribute) {
+                    if CGRect(origin: p, size: s).intersects(effArea) {
+                        queue.append((w, 1, false, 8))
+                    }
+                }
+            }
+        }
+        if let appKids = attr(appEl, kAXChildrenAttribute) as? [AXUIElement] {
+            for k in appKids where str(k, kAXRoleAttribute) == "AXMenu" {
+                queue.append((k, 1, false, 10))
+            }
+        }
         var qHead = 0
         while qHead < queue.count && visited < 1200 {
             if checkAbort() { break }
@@ -767,6 +982,7 @@ final class LiveAXGrounder {
             let el = item.el
             let depth = item.depth
             let inWeb = item.inWeb
+            let itemBonus = item.bonus
             if depth > (inWeb ? 18 : 14) { continue }
             visited += 1
             let role = str(el, kAXRoleAttribute)
@@ -839,7 +1055,7 @@ final class LiveAXGrounder {
                         let entry = "\"\(clipped)\"@(\(nx),\(ny))"
                         if !seen.contains(entry) {
                             seen.insert(entry)
-                            var score = 1 // Keep visible controls discoverable even if task uses synonyms
+                            var score = 1 + itemBonus // Keep visible controls & open menus/sheets discoverable!
                             for term in taskTerms {
                                 if low == term { score += 12 }
                                 else if term.count >= 2 && low.contains(term) { score += 6 }
@@ -854,7 +1070,7 @@ final class LiveAXGrounder {
             }
 
             if let ch = attr(el, kAXChildrenAttribute) as? [AXUIElement] {
-                for c in ch { queue.append((c, depth + 1, nowInWeb)) }
+                for c in ch { queue.append((c, depth + 1, nowInWeb, itemBonus)) }
             }
         }
 
@@ -916,6 +1132,9 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var streamCfg: SCStreamConfiguration?
     private var isWindowCapture = false
+    private var pidInclusiveCapture = false
+    private var displayOrigin: CGPoint = .zero
+    private var displaySize: CGSize = .zero
     private let q = DispatchQueue(label: "flashcua.desktop.eyes", qos: .userInteractive)
     private let cond = NSCondition()
     private let metaLock = NSLock()
@@ -937,6 +1156,11 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         get { metaLock.lock(); defer { metaLock.unlock() }; return _roiNorm }
         set { metaLock.lock(); _roiNorm = newValue; metaLock.unlock() }
     }
+    private var _zoomNormRect: CGRect? = nil // Normalized 0..999 foveated MSR_ASE_CORE crop-zoom box!
+    var zoomNormRect: CGRect? {
+        get { metaLock.lock(); defer { metaLock.unlock() }; return _zoomNormRect }
+        set { metaLock.lock(); _zoomNormRect = newValue; metaLock.unlock() }
+    }
     private var frameSeq: Int = 0
     private var frameTimeMs: Double = 0.0
     private var _area: CGRect = .zero
@@ -946,6 +1170,18 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     var targetLabel: String = ""
     var targetPid: pid_t? = nil
+    var targetWindowID: CGWindowID? = nil
+
+    func activeCaptureCGRect() -> CGRect {
+        let base = area
+        guard let z = zoomNormRect else { return base }
+        return CGRect(
+            x: base.minX + (z.minX / 999.0) * base.width,
+            y: base.minY + (z.minY / 999.0) * base.height,
+            width: max(8.0, (z.width / 999.0) * base.width),
+            height: max(8.0, (z.height / 999.0) * base.height)
+        )
+    }
 
     init(w: Int, h: Int, enableMsr: Bool = true) {
         self.w = w
@@ -969,6 +1205,14 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         if outRGB.count != dstW * dstH * 3 { outRGB = [UInt8](repeating: 0, count: dstW * dstH * 3) }
         if outBGRA.count != dstW * dstH * 4 { outBGRA = [UInt8](repeating: 0, count: dstW * dstH * 4) }
 
+        var cropX = 0, cropY = 0, cropW = 0, cropH = 0
+        if let z = zoomNormRect {
+            cropX = max(0, min(srcW - 32, Int((z.minX / 999.0 * Double(srcW)).rounded())))
+            cropY = max(0, min(srcH - 32, Int((z.minY / 999.0 * Double(srcH)).rounded())))
+            cropW = max(32, min(srcW - cropX, Int((z.width / 999.0 * Double(srcW)).rounded())))
+            cropH = max(32, min(srcH - cropY, Int((z.height / 999.0 * Double(srcH)).rounded())))
+        }
+
         var didHwMsr = false
         var usedAse = false
         var histOk = false
@@ -983,8 +1227,10 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             let rc: Int32 = outRGB.withUnsafeMutableBufferPointer { rgbBuf in
                 outHist.withUnsafeMutableBufferPointer { histBuf in
-                    fcua_msr_scale_bgra_to_rgb_and_hist(
-                        ctx, surf, Int32(dstW), Int32(dstH),
+                    fcua_msr_crop_scale_bgra_to_rgb_and_hist(
+                        ctx, surf,
+                        Int32(cropX), Int32(cropY), Int32(cropW), Int32(cropH),
+                        Int32(dstW), Int32(dstH),
                         Int32(rx), Int32(ry), Int32(rw), Int32(rh),
                         rgbBuf.baseAddress, histBuf.baseAddress, &usedAse
                     )
@@ -999,8 +1245,13 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             CVPixelBufferLockBaseAddress(pb, .readOnly)
             if let base = CVPixelBufferGetBaseAddress(pb) {
                 let srcStride = CVPixelBufferGetBytesPerRow(pb)
+                let effX = (cropW >= 32 && cropH >= 32) ? cropX : 0
+                let effY = (cropW >= 32 && cropH >= 32) ? cropY : 0
+                let effW = (cropW >= 32 && cropH >= 32) ? cropW : srcW
+                let effH = (cropW >= 32 && cropH >= 32) ? cropH : srcH
+                let cropPtr = base.advanced(by: effY * srcStride + effX * 4)
                 outBGRA.withUnsafeMutableBufferPointer { dstB in
-                    var srcBuf = vImage_Buffer(data: base, height: vImagePixelCount(srcH), width: vImagePixelCount(srcW), rowBytes: srcStride)
+                    var srcBuf = vImage_Buffer(data: cropPtr, height: vImagePixelCount(effH), width: vImagePixelCount(effW), rowBytes: srcStride)
                     var dstBuf = vImage_Buffer(data: dstB.baseAddress!, height: vImagePixelCount(dstH), width: vImagePixelCount(dstW), rowBytes: dstW * 4)
                     vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
 
@@ -1014,6 +1265,27 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             histOk = false
         }
         return (usedAse, histOk)
+    }
+
+    func setZoomNormRect(_ newZoom: CGRect?) {
+        // Immediately re-crop/upscale retained lastPB via MSR_ASE_CORE so static windows zoom in <1 ms!
+        q.sync {
+            self.zoomNormRect = newZoom
+            guard let pb = self.lastPB else { return }
+            let r = self.convertPixelBuffer(pb, dstW: self.w, dstH: self.h,
+                                            outRGB: &self.scratchRGB, outBGRA: &self.scratchBGRA, outHist: &self.scratchHist)
+            self.cond.lock()
+            self.latestRGB = self.scratchRGB
+            self.prevRGB = self.scratchRGB
+            self.latestHist = self.scratchHist
+            self.prevHist = self.scratchHist
+            self.hasHwHist = r.hasHist
+            self.frameTimeMs = Clock.ms()
+            if self.frameSeq == 0 { self.frameSeq = 1 }
+            self.cond.broadcast()
+            self.cond.unlock()
+            self.metaLock.lock(); self._hwAseActive = r.usedAse; self.metaLock.unlock()
+        }
     }
 
     func setOutputSize(w newW: Int, h newH: Int) {
@@ -1052,18 +1324,30 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func clampedSourceRect(for globalRect: CGRect) -> CGRect {
+        let localX = max(0.0, min(displaySize.width - 64.0, globalRect.minX - displayOrigin.x))
+        let localY = max(0.0, min(displaySize.height - 64.0, globalRect.minY - displayOrigin.y))
+        let localW = max(64.0, min(displaySize.width - localX, globalRect.width))
+        let localH = max(64.0, min(displaySize.height - localY, globalRect.height))
+        return CGRect(x: localX, y: localY, width: localW, height: localH)
+    }
+
     func updateWindowBoundsIfChanged(_ newRect: CGRect) -> Bool {
         let old = area
         area = newRect
         guard isWindowCapture, let st = stream, let cfg = streamCfg else { return false }
-        if abs(newRect.width - old.width) < 12 && abs(newRect.height - old.height) < 12 { return false }
+        let moved = abs(newRect.minX - old.minX) >= 6 || abs(newRect.minY - old.minY) >= 6
+        let resized = abs(newRect.width - old.width) >= 12 || abs(newRect.height - old.height) >= 12
+        if !resized && !(pidInclusiveCapture && moved) { return false }
         let maxDim = 1280.0
         let scale = min(1.0, maxDim / max(newRect.width, newRect.height))
         let srcW = max(64, (Int((newRect.width * scale).rounded()) / 2) * 2)
         let srcH = max(64, (Int((newRect.height * scale).rounded()) / 2) * 2)
-        if srcW == cfg.width && srcH == cfg.height { return false }
         cfg.width = srcW
         cfg.height = srcH
+        if pidInclusiveCapture {
+            cfg.sourceRect = clampedSourceRect(for: newRect)
+        }
         let sem = DispatchSemaphore(value: 0)
         st.updateConfiguration(cfg) { _ in sem.signal() }
         _ = sem.wait(timeout: .now() + 0.5)
@@ -1073,15 +1357,12 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
     func start(windowQuery: String?, windowID: CGWindowID?, displayIndex: Int?) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let filter: SCContentFilter
+        var resolvedWin: SCWindow? = nil
         if let wid = windowID {
             guard let win = content.windows.first(where: { $0.windowID == wid }) else {
                 throw NSError(domain: "FlashCUA", code: 1, userInfo: [NSLocalizedDescriptionKey: "Window ID \(wid) not found"])
             }
-            isWindowCapture = true
-            area = win.frame
-            targetPid = win.owningApplication?.processID
-            targetLabel = "Window[\(win.windowID)] \(win.owningApplication?.applicationName ?? "?") — \"\(win.title ?? "")\" (\(Int(area.width))x\(Int(area.height)) at \(Int(area.minX)),\(Int(area.minY)))"
-            filter = SCContentFilter(desktopIndependentWindow: win)
+            resolvedWin = win
         } else if let query = windowQuery?.lowercased(), !query.isEmpty {
             let matches = content.windows.filter { win in
                 let appName = (win.owningApplication?.applicationName ?? "").lowercased()
@@ -1092,17 +1373,38 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let win = matches.first else {
                 throw NSError(domain: "FlashCUA", code: 2, userInfo: [NSLocalizedDescriptionKey: "No visible window matching '\(windowQuery!)' (use --list to inspect)"])
             }
+            resolvedWin = win
+        }
+
+        if let win = resolvedWin {
             isWindowCapture = true
             area = win.frame
             targetPid = win.owningApplication?.processID
-            targetLabel = "Window[\(win.windowID)] \(win.owningApplication?.applicationName ?? "?") — \"\(win.title ?? "")\" (\(Int(area.width))x\(Int(area.height)) at \(Int(area.minX)),\(Int(area.minY)))"
-            filter = SCContentFilter(desktopIndependentWindow: win)
+            targetWindowID = win.windowID
+
+            // PID-Inclusive Display Capture: captures target app's window PLUS any right-click menus,
+            // dropdown popovers, and modal Open/Save sheets belonging to owningApp while excluding all
+            // other apps and our Fairy Orb overlay!
+            let centerPt = CGPoint(x: win.frame.midX, y: win.frame.midY)
+            if let owningApp = win.owningApplication,
+               let disp = content.displays.first(where: { $0.frame.contains(centerPt) }) ?? content.displays.first {
+                pidInclusiveCapture = true
+                displayOrigin = disp.frame.origin
+                displaySize = disp.frame.size
+                targetLabel = "Window[\(win.windowID)] \(owningApp.applicationName) — \"\(win.title ?? "")\" (\(Int(area.width))x\(Int(area.height)) at \(Int(area.minX)),\(Int(area.minY))) [PID-inclusive]"
+                filter = SCContentFilter(display: disp, including: [owningApp], exceptingWindows: [])
+            } else {
+                pidInclusiveCapture = false
+                targetLabel = "Window[\(win.windowID)] \(win.owningApplication?.applicationName ?? "?") — \"\(win.title ?? "")\" (\(Int(area.width))x\(Int(area.height)) at \(Int(area.minX)),\(Int(area.minY)))"
+                filter = SCContentFilter(desktopIndependentWindow: win)
+            }
         } else {
             let displays = content.displays
             guard !displays.isEmpty else {
                 throw NSError(domain: "FlashCUA", code: 3, userInfo: [NSLocalizedDescriptionKey: "No capturable displays found"])
             }
             isWindowCapture = false
+            pidInclusiveCapture = false
             // Default to Monitor #2 (index 1) when present unless --display is explicitly specified!
             let idx: Int
             if let di = displayIndex, di >= 0 && di < displays.count {
@@ -1126,6 +1428,9 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         let cfg = SCStreamConfiguration()
         cfg.width = srcW
         cfg.height = srcH
+        if pidInclusiveCapture {
+            cfg.sourceRect = clampedSourceRect(for: curArea)
+        }
         cfg.scalesToFit = true
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.colorSpaceName = CGColorSpace.sRGB
@@ -1390,8 +1695,38 @@ final class DesktopEngineClient {
     }
 }
 
-// MARK: - CLI
+// MARK: - CLI & Thread-Safe Global Abort Guard
 
+enum AbortGuard {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var aborted = false
+    static func trigger() {
+        lock.lock(); aborted = true; lock.unlock()
+    }
+    static func pollEsc() -> Bool {
+        lock.lock()
+        let already = aborted
+        lock.unlock()
+        if already { return true }
+        if CGEventSource.keyState(.combinedSessionState, key: 53) {
+            fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC keyState detected)!\n", stderr)
+            trigger()
+            return true
+        }
+        return false
+    }
+}
+
+func computeAspectGrid(area: CGRect, targetTokens: Int) -> (Int, Int) {
+    let aspect = max(0.35, min(3.0, Double(area.width) / max(1.0, Double(area.height))))
+    let gw = max(6, min(28, Int((sqrt(Double(targetTokens) * aspect)).rounded())))
+    let gh = max(6, min(24, Int((Double(targetTokens) / Double(gw)).rounded())))
+    return (gw * 32, gh * 32)
+}
+
+@main
+enum FlashCuaDesktopMain {
+static func main() {
 let cliArgs = Array(CommandLine.arguments.dropFirst())
 func opt(_ name: String) -> String? {
     cliArgs.lastIndex(of: "--" + name).flatMap { $0 + 1 < cliArgs.count ? cliArgs[$0 + 1] : nil }
@@ -1415,9 +1750,14 @@ if hasFlag("help") || hasFlag("h") {
       --once                   Execute at most 1 step and exit
       --max-steps <N>          Maximum steps before stopping (default: 20)
       --step-delay-ms <N>      UI settle wait after each action in ms (default: 250)
-      --keep-pointer           Snap cursor back to user position after clicks (default: on for --window)
-      --no-keep-pointer        Leave cursor where FlashCUA clicked
-      --post-to-pid            Send CGEvents directly to target window PID without moving global cursor
+      --keep-pointer           Snap cursor back to user position in --foreground mode
+      --no-keep-pointer        Leave cursor where FlashCUA clicked in --foreground mode
+      --background             Zero-interference background AX + window-stamped postToPid delivery (default ON for --window)
+      --foreground             Legacy foreground HID tap mode (moves system cursor & activates target app)
+      --post-to-pid            Alias for --background
+      --cursor                 Show glowing Fairy Orb virtual second cursor + stardust trail (default ON; invisible to VLM!)
+      --no-cursor              Hide the Fairy Orb virtual cursor overlay
+      --sticky-zoom            Keep «zoom!X1,Y1,X2,Y2» active after clicks until «unzoom!» (default: auto-unzoom)
       --json                   Emit one JSON record per step on stdout
 
     Engine options:
@@ -1478,12 +1818,6 @@ guard let taskGoal = opt("task"), !taskGoal.isEmpty else {
 let adaptiveRes = hasFlag("adaptive-res")
 let explicitSize = opt("size")
 let explicitRlt = opt("rlt")
-func computeAspectGrid(area: CGRect, targetTokens: Int) -> (Int, Int) {
-    let aspect = max(0.35, min(3.0, Double(area.width) / max(1.0, Double(area.height))))
-    let gw = max(6, min(28, Int((sqrt(Double(targetTokens) * aspect)).rounded())))
-    let gh = max(6, min(24, Int((Double(targetTokens) / Double(gw)).rounded())))
-    return (gw * 32, gh * 32)
-}
 let initialDims = explicitSize?.split(separator: "x").compactMap { Int($0) }
 func roundTo32(_ d: Int) -> Int { max(64, min(2048, ((d + 16) / 32) * 32)) }
 var capW = (initialDims?.count == 2) ? roundTo32(initialDims![0]) : (adaptiveRes ? 448 : 640)
@@ -1506,8 +1840,12 @@ let jsonMode = hasFlag("json")
 let maxSteps = runOnce ? 1 : max(1, Int(opt("max-steps") ?? "20") ?? 20)
 let stepDelayMs = Int(opt("step-delay-ms") ?? "250") ?? 250
 let fixedDelay = hasFlag("fixed-delay")
-let postToPidOnly = hasFlag("post-to-pid")
-let keepPointer = hasFlag("no-keep-pointer") ? false : (hasFlag("keep-pointer") || windowQuery != nil || windowID != nil)
+let isWindowTarget = (windowQuery != nil || windowID != nil)
+// Zero-interference background delivery is DEFAULT ON for --window/--window-id so senpai's real mouse & keyboard stay 100% free!
+let backgroundMode = hasFlag("foreground") ? false : (hasFlag("background") || hasFlag("post-to-pid") || isWindowTarget)
+let showCursor = !hasFlag("no-cursor")
+let stickyZoom = hasFlag("sticky-zoom")
+let keepPointer = hasFlag("no-keep-pointer") ? false : (hasFlag("keep-pointer") || (!backgroundMode && isWindowTarget))
 let saveFramesDir = opt("save-frames")
 
 let useAxGround = !hasFlag("no-ax") && (windowQuery != nil || windowID != nil)
@@ -1537,7 +1875,8 @@ let thinkNote = (baseThinkInt > 0 || autoThinkBudget > 0) ? "\nWhen <think> is o
 let desktopSysPrompt = """
 macOS desktop agent. Output ONLY ONE RIL command in « » per screenshot. No prose.
 Coords X,Y in 0..999 (0,0 top-left, 999,999 bottom-right).
-Commands: «click!X,Y» «double!X,Y» «right!X,Y» «middle!X,Y» «move!X,Y» «drag!X1,Y1,X2,Y2» «scroll!N,X,Y» (N<0 down, N>0 up) «type!"text"» «key!cmd,a» «noop!» «done!"summary"» «fail!"reason"»
+Commands: «click!X,Y» «double!X,Y» «right!X,Y» «middle!X,Y» «move!X,Y» «drag!X1,Y1,X2,Y2» «scroll!N,X,Y» (N<0 down, N>0 up) «type!"text"» «key!cmd,a» «zoom!X1,Y1,X2,Y2» «unzoom!» «noop!» «done!"summary"» «fail!"reason"»
+Use «zoom!X1,Y1,X2,Y2» for tiny/unclear text or icons (hardware 2x-4x crisp upscale).
 When UI["label"@(X,Y)] coordinates are listed, use those exact X,Y centers for matching controls.
 Act only on visible elements. NEVER call «done!» until EVERY step of the task is visibly complete on screen.\(thinkNote)
 """
@@ -1551,32 +1890,16 @@ app.setActivationPolicy(.accessory)
 MainActor.assumeIsolated { DesktopHands.readLayout() }
 
 // Global + Local + HID-polled ESC emergency stop (works even under SecureEventInput!)
-let abortLock = NSLock()
-var abortedByUser = false
-func triggerAbort() { abortLock.lock(); abortedByUser = true; abortLock.unlock() }
-func pollEsc() -> Bool {
-    abortLock.lock()
-    let already = abortedByUser
-    abortLock.unlock()
-    if already { return true }
-    if CGEventSource.keyState(.combinedSessionState, key: 53) {
-        fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC keyState detected)!\n", stderr)
-        triggerAbort()
-        return true
-    }
-    return false
-}
-
 NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { ev in
     if ev.keyCode == 53 && ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != DesktopHands.mark {
         fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC pressed)!\n", stderr)
-        triggerAbort()
+        AbortGuard.trigger()
     }
 }
 NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
     if ev.keyCode == 53 && ev.cgEvent?.getIntegerValueField(.eventSourceUserData) != DesktopHands.mark {
         fputs("\n[flashcua_desktop] EMERGENCY STOP (ESC pressed)!\n", stderr)
-        triggerAbort()
+        AbortGuard.trigger()
     }
     return ev
 }
@@ -1639,9 +1962,23 @@ Thread.detachNewThread {
         }
     }
 
-    let hands = DesktopHands(area: { eyes.area }, targetPid: eyes.targetPid, postToPidOnly: postToPidOnly, dry: dryRun, keepPointer: keepPointer, checkAbort: pollEsc)
+    let hands = DesktopHands(
+        area: { eyes.area },
+        activeRect: { eyes.activeCaptureCGRect() },
+        targetPid: eyes.targetPid,
+        targetWindowID: { eyes.targetWindowID },
+        backgroundMode: backgroundMode,
+        dry: dryRun,
+        keepPointer: keepPointer,
+        showCursor: showCursor,
+        checkAbort: AbortGuard.pollEsc
+    )
 
-    // Clean SIGINT/SIGTERM teardown so held modifiers / mouse buttons are NEVER left stuck in WindowServer!
+    if showCursor {
+        FairyCursorOverlay.shared.start(forCGRect: eyes.area)
+    }
+
+    // Clean SIGINT/SIGTERM teardown so held modifiers / mouse buttons / overlay are NEVER left behind!
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
     let sigQueue = DispatchQueue(label: "flashcua.signals")
@@ -1649,8 +1986,9 @@ Thread.detachNewThread {
         let src = DispatchSource.makeSignalSource(signal: sig, queue: sigQueue)
         src.setEventHandler {
             fputs("\n[flashcua_desktop] Signal \(sig) received — releasing modifiers & shutting down cleanly...\n", stderr)
-            triggerAbort()
+            AbortGuard.trigger()
             hands.letGo()
+            if showCursor { FairyCursorOverlay.shared.stop() }
             eyes.stopSync()
             client.stop()
             exit(130)
@@ -1660,9 +1998,8 @@ Thread.detachNewThread {
     }
     _ = sigSources
 
-    // Activate target window app once at startup (when not dry-run / post-to-pid) so even the
-    // very first click registers directly on macOS controls instead of being eaten by focus activation.
-    if !dryRun && !postToPidOnly, let pid = eyes.targetPid {
+    // Only activate target app in explicit --foreground mode (NEVER steal focus in zero-interference --background mode!)
+    if !dryRun && !hands.backgroundMode, let pid = eyes.targetPid {
         DispatchQueue.main.sync {
             _ = NSRunningApplication(processIdentifier: pid)?.activate(options: [])
         }
@@ -1672,7 +2009,7 @@ Thread.detachNewThread {
     if !jsonMode {
         print("FlashCUA-Apple9 Live Desktop CUA")
         print("  Target  : \(eyes.targetLabel)")
-        print("  Input   : \(capW)x\(capH) | RLT=\(rltBudget) | AX=\(useAxGround ? "ON" : "OFF") | MSR_HW=\(eyes.hwMsrActive ? "ON" : "OFF") | max_steps=\(maxSteps) | dry_run=\(dryRun)")
+        print("  Input   : \(capW)x\(capH) | RLT=\(rltBudget) | AX=\(useAxGround ? "ON" : "OFF") | MSR_HW=\(eyes.hwMsrActive ? "ON" : "OFF") | Mode=\(hands.backgroundMode ? "BG-VIRTUAL" : "FG-HID") | Orb=\(showCursor ? "ON" : "OFF") | max_steps=\(maxSteps) | dry_run=\(dryRun)")
         print("  Task    : \(taskGoal)")
         print("  Safety  : Press ESC anytime for immediate emergency stop")
     }
@@ -1701,7 +2038,7 @@ Thread.detachNewThread {
     usleep(120_000) // Let SCStream deliver initial clean frame
 
     for stepIdx in 1...maxSteps {
-        if pollEsc() {
+        if AbortGuard.pollEsc() {
             hands.letGo()
             finalStatus = "aborted"
             break
@@ -1724,8 +2061,9 @@ Thread.detachNewThread {
         // Ultra-terse post-image action history + task-filtered live AXUIElement control map (<80 tok, 0 ms Chunk-0 re-prefill!)
         // Place UI[...] -> Plan (if any) -> Steps (with observed state transitions!) -> State right before Next:!
         var axSnap = LiveAXGrounder.SnapshotResult(stateLine: "", shortState: "", uiLine: "", liveFrame: nil, coordsToLabel: [])
+        let activeZoomCG: CGRect? = eyes.zoomNormRect != nil ? eyes.activeCaptureCGRect() : nil
         if useAxGround, let pid = eyes.targetPid {
-            axSnap = LiveAXGrounder.snapshot(pid: pid, area: eyes.area, taskHint: taskGoal, checkAbort: pollEsc)
+            axSnap = LiveAXGrounder.snapshot(pid: pid, area: eyes.area, zoomRect: activeZoomCG, taskHint: taskGoal, checkAbort: AbortGuard.pollEsc)
             if let lf = axSnap.liveFrame {
                 if eyes.updateWindowBoundsIfChanged(lf) { needCacheReset = true }
             }
@@ -1740,6 +2078,9 @@ Thread.detachNewThread {
             }
         }
         var postNote = ""
+        if let z = eyes.zoomNormRect {
+            postNote += "\nZoom: active on (\(Int(z.minX)),\(Int(z.minY)))-(\(Int(z.maxX)),\(Int(z.maxY))) via MSR_ASE_CORE; coords 0..999 map inside zoomed view (call «unzoom!» to return)."
+        }
         if !axSnap.uiLine.isEmpty { postNote += "\n\(axSnap.uiLine)" }
         if !planSteps.isEmpty {
             let clampedIdx = min(planCursor, planSteps.count - 1)
@@ -1770,9 +2111,9 @@ Thread.detachNewThread {
 
         let doReset = needCacheReset
         needCacheReset = false
-        guard let res = client.infer(w: capW, h: capH, rgb: frame.rgb, postNote: postNote, resetCache: doReset, frameThink: stepThink, checkAbort: pollEsc),
+        guard let res = client.infer(w: capW, h: capH, rgb: frame.rgb, postNote: postNote, resetCache: doReset, frameThink: stepThink, checkAbort: AbortGuard.pollEsc),
               let ril = res["ril"] as? String else {
-            if pollEsc() {
+            if AbortGuard.pollEsc() {
                 hands.letGo()
                 finalStatus = "aborted"
             } else {
@@ -1783,7 +2124,7 @@ Thread.detachNewThread {
         }
 
         // CRITICAL safety check: if ESC was pressed during inference, abort BEFORE executing anything!
-        if pollEsc() {
+        if AbortGuard.pollEsc() {
             hands.letGo()
             finalStatus = "aborted"
             break
@@ -1853,12 +2194,13 @@ Thread.detachNewThread {
             }
         }
 
-        // Handle terminal / noop-zoom / multi-step > chains sequentially!
+        // Handle terminal / foveated zoom / noop-zoom / multi-step > chains sequentially!
         var hitTerminal = false
         var didAdaptiveZoom = false
         var executedAny = false
         var needsStabilize = false
         var allPassive = true
+        var lastPointVerb: (name: String, pt: CGPoint)? = nil
 
         if !dryRun {
             // Snapshot fresh pre-action visual baseline right BEFORE execution!
@@ -1866,7 +2208,7 @@ Thread.detachNewThread {
         }
 
         for step in parsed {
-            if pollEsc() {
+            if AbortGuard.pollEsc() {
                 hands.letGo()
                 finalStatus = "aborted"
                 hitTerminal = true
@@ -1887,12 +2229,48 @@ Thread.detachNewThread {
                     hitTerminal = true
                     break
                 }
+                if name == "zoom", args.count == 4,
+                   let x1 = Double(args[0]), let y1 = Double(args[1]),
+                   let x2 = Double(args[2]), let y2 = Double(args[3]) {
+                    // Compose nested zooms cleanly against current normalized zoom box
+                    let baseZ = eyes.zoomNormRect ?? CGRect(x: 0, y: 0, width: 999, height: 999)
+                    let lx = min(max(min(x1, x2), 0), 999)
+                    let ly = min(max(min(y1, y2), 0), 999)
+                    let rx = min(max(max(x1, x2), 0), 999)
+                    let ry = min(max(max(y1, y2), 0), 999)
+                    let bw = max(80.0, rx - lx)
+                    let bh = max(80.0, ry - ly)
+                    let nextZ = CGRect(
+                        x: baseZ.minX + (lx / 999.0) * baseZ.width,
+                        y: baseZ.minY + (ly / 999.0) * baseZ.height,
+                        width: min(999.0 - baseZ.minX, (bw / 999.0) * baseZ.width),
+                        height: min(999.0 - baseZ.minY, (bh / 999.0) * baseZ.height)
+                    )
+                    eyes.setZoomNormRect(nextZ)
+                    needCacheReset = true
+                    if showCursor { FairyCursorOverlay.shared.showZoomBox(eyes.activeCaptureCGRect()) }
+                    if !jsonMode { print("           [◎] MSR_ASE_CORE foveated zoom -> (\(Int(nextZ.minX)),\(Int(nextZ.minY)))-(\(Int(nextZ.maxX)),\(Int(nextZ.maxY))) [ASE=\(eyes.hwAseActive ? "ON" : "OFF")]") }
+                    didAdaptiveZoom = true
+                    break
+                }
+                if name == "unzoom" {
+                    eyes.setZoomNormRect(nil)
+                    needCacheReset = true
+                    if showCursor { FairyCursorOverlay.shared.showZoomBox(nil) }
+                    if !jsonMode { print("           [◎] Unzoomed -> full view") }
+                    didAdaptiveZoom = true
+                    break
+                }
                 if (name == "noop" || name == "wait") && adaptiveRes && !escalatedHiRes {
                     let (hiW, hiH) = computeAspectGrid(area: eyes.area, targetTokens: 240)
                     capW = hiW; capH = hiH; eyes.setOutputSize(w: capW, h: capH); escalatedHiRes = true; needCacheReset = true
                     if !jsonMode { print("           [↑] Adaptive zoom -> \(capW)x\(capH) on \(name)") }
                     didAdaptiveZoom = true
                     break
+                }
+                if ["click", "double", "double_click", "triple", "right", "middle"].contains(name),
+                   let pt = hands.mappedPoint(args, 0) {
+                    lastPointVerb = (name, pt)
                 }
                 if name == "double" || name == "double_click" { needsStabilize = true }
                 if name == "key" && args.contains(where: { $0.lowercased() == "return" || $0.lowercased() == "enter" }) { needsStabilize = true }
@@ -1905,6 +2283,8 @@ Thread.detachNewThread {
                 hands.perform(step)
                 executedAny = true
                 if parsed.count > 1 { usleep(35_000) }
+            } else {
+                hands.perform(step) // Dry-run fairy orb aim preview
             }
         }
 
@@ -1922,13 +2302,31 @@ Thread.detachNewThread {
                 usleep(UInt32(max(20, stepDelayMs) * 1000))
                 waitMsSum += Double(max(20, stepDelayMs))
             } else {
-                let res = eyes.waitForRepaint(after: tActDone, maxWaitMs: Double(max(50, stepDelayMs)), stabilize: needsStabilize, checkAbort: pollEsc)
+                let res = eyes.waitForRepaint(after: tActDone, maxWaitMs: Double(max(50, stepDelayMs)), stabilize: needsStabilize, checkAbort: AbortGuard.pollEsc)
                 waitMsSum += res.ms
                 sawChange = res.changed
             }
 
-            // Strictly match nearestLabel ONLY on 2-coord single-point verbs (never scroll/drag!)
+            // Auto-unzoom cleanly after executing a point action while zoomed (unless --sticky-zoom)
+            if eyes.zoomNormRect != nil && !stickyZoom && lastPointVerb != nil {
+                eyes.setZoomNormRect(nil)
+                needCacheReset = true
+                if showCursor { FairyCursorOverlay.shared.showZoomBox(nil) }
+            }
+
+            // Closed-loop OS AX hit verification: prefer actual AXUIElementCopyElementAtPosition hit summary
+            // + real post-action value/focus delta over approximate nearestLabel heuristics!
             let histItem: String = {
+                if let pv = lastPointVerb, let pid = eyes.targetPid {
+                    let preSummary = hands.lastActionHitSummary
+                    let postHit = LiveAXGrounder.hitTest(pid: pid, point: pv.pt)
+                    if !preSummary.isEmpty {
+                        if let post = postHit, !post.shortSummary.isEmpty, post.shortSummary != preSummary {
+                            return "\(pv.name)(\(preSummary)->\(post.shortSummary))"
+                        }
+                        return "\(pv.name)(\(preSummary))"
+                    }
+                }
                 if parsed.count == 1, case .event(let name, let a, _) = parsed[0],
                    ["click", "double", "double_click", "triple", "right", "middle"].contains(name),
                    a.count == 2, let rx = Double(a[0]), let ry = Double(a[1]),
@@ -1943,7 +2341,7 @@ Thread.detachNewThread {
             // Check post-action OS AX state delta for reliable --plan advancement!
             var axStateChanged = false
             if !planSteps.isEmpty && useAxGround, let pid = eyes.targetPid {
-                let postSnap = LiveAXGrounder.snapshot(pid: pid, area: eyes.area, taskHint: taskGoal, maxItems: 4, checkAbort: pollEsc)
+                let postSnap = LiveAXGrounder.snapshot(pid: pid, area: eyes.area, taskHint: taskGoal, maxItems: 4, checkAbort: AbortGuard.pollEsc)
                 axStateChanged = (postSnap.shortState != prevShortState) || (postSnap.stateLine != prevStateLine)
             }
 
@@ -1986,9 +2384,12 @@ Thread.detachNewThread {
         }
     }
 
+    if showCursor { FairyCursorOverlay.shared.stop() }
     eyes.stopSync()
     client.stop()
     exit(finalStatus == "done" || (dryRun && stepsRun > 0) ? 0 : 2)
 }
 
 app.run()
+}
+}
