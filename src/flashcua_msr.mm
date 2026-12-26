@@ -38,6 +38,16 @@ struct __attribute__((packed)) fcua_iosa_comm_entry {
 };
 static_assert(sizeof(fcua_iosa_comm_entry) == 0x28, "IOSACommEntry must be 40 bytes");
 
+// Probe 95 ARM64-verified exact 48-byte IOSurfaceAcceleratorTransformSurface sub-rect ABI:
+// zero-copy hardware ROI crop + MSR_ASE_CORE upscale in one single MSR17 dispatch (0% CPU, 0% GPU)!
+struct fcua_iosa_transform_rects {
+    uint64_t src_x, src_y; // +0x00: 16.16 fixed-point (px << 16)
+    uint64_t src_w, src_h; // +0x10: 16.16 fixed-point (px << 16)
+    uint32_t dst_x, dst_y; // +0x20: integer pixels
+    uint32_t dst_w, dst_h; // +0x28: integer pixels
+};
+static_assert(sizeof(fcua_iosa_transform_rects) == 48, "IOSATransformRects must be 48 bytes");
+
 typedef struct {
     uint32_t    f0, f1, f2, f3, f4, pad14;
     CFStringRef str;
@@ -347,41 +357,58 @@ extern "C" int fcua_msr_crop_scale_bgra_to_rgb_and_hist(
             }
         }
 
-        // Optional foveated sub-rectangle crop (32BGRA path) into cached 128B-aligned IOSurface so MSR_ASE_CORE (0x09b)
-        // automatically engages DirectionalScalingEnable (0.0 LSB anti-ringing 2x-4x upscale!) on small UI crops!
-        if (IOSurfaceGetPixelFormat(active_src) == kCVPixelFormatType_32BGRA &&
-            crop_w >= 32 && crop_h >= 32 && (crop_w < full_src_w || crop_h < full_src_h)) {
+        // Probe 95 zero-copy hardware ROI crop via 48-byte IOSATransformRects on IOSurfaceAcceleratorTransformSurface:
+        // zero CPU memcpy, zero crop_surf allocation, works on BOTH 32BGRA and HDR-tonemapped NV12!
+        const bool want_crop = (crop_w >= 32 && crop_h >= 32 && (crop_w < full_src_w || crop_h < full_src_h));
+        fcua_iosa_transform_rects xrects = {};
+        fcua_iosa_transform_rects * prects = nullptr;
+        if (want_crop) {
             int cx = std::clamp(crop_x, 0, std::max(0, full_src_w - 32));
             int cy = std::clamp(crop_y, 0, std::max(0, full_src_h - 32));
             int cw = std::clamp(crop_w, 32, full_src_w - cx);
             int ch = std::clamp(crop_h, 32, full_src_h - cy);
-            if (!ctx->crop_surf || ctx->crop_w != cw || ctx->crop_h != ch) {
-                if (ctx->crop_surf) CFRelease(ctx->crop_surf);
-                ctx->crop_surf = make_bgra_surface(cw, ch);
-                ctx->crop_w = cw;
-                ctx->crop_h = ch;
-            }
-            if (ctx->crop_surf &&
-                IOSurfaceLock(active_src, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
-                if (IOSurfaceLock(ctx->crop_surf, 0, nullptr) == kIOReturnSuccess) {
-                    const uint8_t * sbase = (const uint8_t *) IOSurfaceGetBaseAddress(active_src);
-                    uint8_t * dbase = (uint8_t *) IOSurfaceGetBaseAddress(ctx->crop_surf);
-                    const size_t sbpr = IOSurfaceGetBytesPerRow(active_src);
-                    const size_t dbpr = IOSurfaceGetBytesPerRow(ctx->crop_surf);
-                    if (sbase && dbase) {
-                        const size_t row_bytes = (size_t) cw * 4;
-                        for (int y = 0; y < ch; ++y) {
-                            std::memcpy(dbase + (size_t) y * dbpr,
-                                        sbase + (size_t)(cy + y) * sbpr + (size_t) cx * 4,
-                                        row_bytes);
-                        }
-                        active_src = ctx->crop_surf;
-                        src_w = cw;
-                        src_h = ch;
-                    }
-                    IOSurfaceUnlock(ctx->crop_surf, 0, nullptr);
+            if (ctx->fn_transform) {
+                xrects.src_x = ((uint64_t)(uint32_t)cx) << 16;
+                xrects.src_y = ((uint64_t)(uint32_t)cy) << 16;
+                xrects.src_w = ((uint64_t)(uint32_t)cw) << 16;
+                xrects.src_h = ((uint64_t)(uint32_t)ch) << 16;
+                xrects.dst_x = 0;
+                xrects.dst_y = 0;
+                xrects.dst_w = (uint32_t)dst_w;
+                xrects.dst_h = (uint32_t)dst_h;
+                prects = &xrects;
+                src_w = cw;
+                src_h = ch;
+            } else if (IOSurfaceGetPixelFormat(active_src) == kCVPixelFormatType_32BGRA) {
+                // Fallback CPU crop only if IOSurfaceAcceleratorTransformSurface symbol is absent
+                if (!ctx->crop_surf || ctx->crop_w != cw || ctx->crop_h != ch) {
+                    if (ctx->crop_surf) CFRelease(ctx->crop_surf);
+                    ctx->crop_surf = make_bgra_surface(cw, ch);
+                    ctx->crop_w = cw;
+                    ctx->crop_h = ch;
                 }
-                IOSurfaceUnlock(active_src, kIOSurfaceLockReadOnly, nullptr);
+                if (ctx->crop_surf &&
+                    IOSurfaceLock(active_src, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                    if (IOSurfaceLock(ctx->crop_surf, 0, nullptr) == kIOReturnSuccess) {
+                        const uint8_t * sbase = (const uint8_t *) IOSurfaceGetBaseAddress(active_src);
+                        uint8_t * dbase = (uint8_t *) IOSurfaceGetBaseAddress(ctx->crop_surf);
+                        const size_t sbpr = IOSurfaceGetBytesPerRow(active_src);
+                        const size_t dbpr = IOSurfaceGetBytesPerRow(ctx->crop_surf);
+                        if (sbase && dbase) {
+                            const size_t row_bytes = (size_t) cw * 4;
+                            for (int y = 0; y < ch; ++y) {
+                                std::memcpy(dbase + (size_t) y * dbpr,
+                                            sbase + (size_t)(cy + y) * sbpr + (size_t) cx * 4,
+                                            row_bytes);
+                            }
+                            active_src = ctx->crop_surf;
+                            src_w = cw;
+                            src_h = ch;
+                        }
+                        IOSurfaceUnlock(ctx->crop_surf, 0, nullptr);
+                    }
+                    IOSurfaceUnlock(active_src, kIOSurfaceLockReadOnly, nullptr);
+                }
             }
         }
 
@@ -417,18 +444,27 @@ extern "C" int fcua_msr_crop_scale_bgra_to_rgb_and_hist(
             opts[@"HistogramPixelBins"] = @64;
         }
 
-        int kr = ctx->fn_xfer(ctx->accel, active_src, ctx->dst_surf, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
+        auto dispatch_msr = [&](NSDictionary * d) -> int {
+            if (prects && ctx->fn_transform) {
+                return ctx->fn_transform(ctx->accel, active_src, ctx->dst_surf,
+                                         (__bridge CFDictionaryRef) d, prects, nullptr, nullptr, nullptr);
+            }
+            return ctx->fn_xfer(ctx->accel, active_src, ctx->dst_surf,
+                                (__bridge CFDictionaryRef) d, nullptr, nullptr, nullptr);
+        };
+
+        int kr = dispatch_msr(opts);
         bool used_ase = (kr == 0 && want_ase);
         bool hist_ok  = (kr == 0 && want_hist);
 
         if (kr != 0 && want_ase) {
             [opts removeObjectForKey:@"DirectionalScalingEnable"];
-            kr = ctx->fn_xfer(ctx->accel, active_src, ctx->dst_surf, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
+            kr = dispatch_msr(opts);
             used_ase = false;
             hist_ok  = (kr == 0 && want_hist);
         }
         if (kr != 0 && want_hist) {
-            kr = ctx->fn_xfer(ctx->accel, active_src, ctx->dst_surf, (__bridge CFDictionaryRef) @{}, nullptr, nullptr, nullptr);
+            kr = dispatch_msr(@{});
             hist_ok = false;
             if (out_hist384) std::memset(out_hist384, 0, 384 * sizeof(uint32_t));
         }

@@ -106,6 +106,7 @@ for t in $(seq 1 "$TRIALS"); do
   sleep 1.1
   run_with_timeout "$TRIAL_TIMEOUT_S" ./scripts/run_desktop.sh \
     --window "FlashCUA Desktop Sandbox" --auto-think 64 \
+    --save-frames "$ROOT/results/trajectories/sandbox_t${t}" \
     --max-steps 10 --step-delay-ms 250 \
     --task 'Click the Message text box, type hello nei-chan, check Confirm live handoff, click Submit, then output done once DONE - VERIFIED appears.' \
     > "$LOGF" 2>&1 || true
@@ -125,6 +126,7 @@ for t in $(seq 1 "$TRIALS"); do
     ACTIVE_APP="Calculator"; ACTIVE_WID="$WID"
     run_with_timeout "$TRIAL_TIMEOUT_S" ./scripts/run_desktop.sh \
       --window-id "$WID" --auto-think 64 \
+      --save-frames "$ROOT/results/trajectories/calc_t${t}" \
       --max-steps 14 --step-delay-ms 250 \
       --task 'Compute 42 * 13 by clicking the Calculator buttons in sequence (4, 2, multiply, 1, 3, equals). Once the final product appears on main display, call done with that result.' \
       > "$LOGF" 2>&1 || true
@@ -152,6 +154,7 @@ for t in $(seq 1 "$TRIALS"); do
     ACTIVE_APP="Finder"; ACTIVE_WID="$WID"
     run_with_timeout "$TRIAL_TIMEOUT_S" ./scripts/run_desktop.sh \
       --window-id "$WID" --auto-think 64 \
+      --save-frames "$ROOT/results/trajectories/finder_t${t}" \
       --max-steps 8 --step-delay-ms 300 \
       --task 'Double-click the folder named "nei-chan-target" to open it. Once inside nei-chan-target and you see the .txt file, output done with that exact .txt filename.' \
       > "$LOGF" 2>&1 || true
@@ -178,6 +181,7 @@ for t in $(seq 1 "$TRIALS"); do
     ACTIVE_APP="TextEdit"; ACTIVE_WID="$WID"
     run_with_timeout "$TRIAL_TIMEOUT_S" ./scripts/run_desktop.sh \
       --window-id "$WID" --auto-think 64 \
+      --save-frames "$ROOT/results/trajectories/textedit_t${t}" \
       --max-steps 10 --step-delay-ms 250 \
       --task 'Click in the blank white document area, type "Hello from Nei-chan on FlashCUA!", press Command+A to select all, press Command+B to make it bold, then output done!"Typed and bolded".' \
       > "$LOGF" 2>&1 || true
@@ -203,6 +207,7 @@ for t in $(seq 1 "$TRIALS"); do
     ACTIVE_APP="Terminal"; ACTIVE_WID="$WID"
     run_with_timeout "$TRIAL_TIMEOUT_S" ./scripts/run_desktop.sh \
       --window-id "$WID" --auto-think 64 \
+      --save-frames "$ROOT/results/trajectories/terminal_t${t}" \
       --max-steps 8 --step-delay-ms 300 \
       --task "Click inside the Terminal window, type \"uname -m && echo \$((193*37+${t}))\", press Return, wait until the output appears, then output done with the architecture and computed number shown." \
       > "$LOGF" 2>&1 || true
@@ -237,6 +242,7 @@ EOF
     sleep 1.2
     run_with_timeout "$TRIAL_TIMEOUT_S" ./scripts/run_desktop.sh \
       --window-id "$WID" --auto-think 64 \
+      --save-frames "$ROOT/results/trajectories/safari_t${t}" \
       --max-steps 10 --step-delay-ms 300 \
       --task 'Scroll down inside this page using scroll!-8,500,500 until the green SECRET TOKEN box is visible, then output done with the exact SECRET TOKEN value.' \
       > "$LOGF" 2>&1 || true

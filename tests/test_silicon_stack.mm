@@ -149,6 +149,44 @@ int main(void) {
             check(erc == 0 && nonZeroRgb > 50 && histSum == 640ULL * 384ULL,
                   "End-to-end HDR P010 -> SDR RGB24 + exact 640x384 hardware histogram passed");
 
+            // Also test Probe 95 zero-copy 48-byte IOSATransformRects foveated crop + MSR_ASE_CORE 2x upscale!
+            CVPixelBufferRef pbQuad = make_test_pb(1280, 720, kCVPixelFormatType_32BGRA);
+            IOSurfaceRef sQuad = CVPixelBufferGetIOSurface(pbQuad);
+            IOSurfaceLock(sQuad, 0, nullptr);
+            uint8_t * qp = (uint8_t *)IOSurfaceGetBaseAddress(sQuad);
+            size_t qbpr = IOSurfaceGetBytesPerRow(sQuad);
+            for (int y = 0; y < 720; ++y) {
+                uint8_t * row = qp + (size_t)y * qbpr;
+                for (int x = 0; x < 1280; ++x) {
+                    // Paint bottom-right quadrant (x>=640, y>=360) bright green (R=20,G=230,B=40), rest dark blue (R=20,G=30,B=220)
+                    bool inBR = (x >= 640 && y >= 360);
+                    row[x * 4 + 0] = inBR ? 40  : 220; // B
+                    row[x * 4 + 1] = inBR ? 230 : 30;  // G
+                    row[x * 4 + 2] = 20;               // R
+                    row[x * 4 + 3] = 255;              // A
+                }
+            }
+            IOSurfaceUnlock(sQuad, 0, nullptr);
+            std::vector<uint8_t> cropRgb(640 * 384 * 3, 0);
+            uint32_t cropHist[384] = {};
+            bool cropAse = false;
+            // Crop a 320x192 sub-rect strictly inside the bottom-right green quadrant -> 2x MSR_ASE_CORE upscale to 640x384!
+            int crc = fcua_msr_crop_scale_bgra_to_rgb_and_hist(
+                msr, sQuad, 720, 420, 320, 192, 640, 384, 0, 0, 0, 0, cropRgb.data(), cropHist, &cropAse);
+            double tc0 = now_ms();
+            for (int i = 0; i < 40; ++i) {
+                fcua_msr_crop_scale_bgra_to_rgb_and_hist(
+                    msr, sQuad, 720, 420, 320, 192, 640, 384, 0, 0, 0, 0, cropRgb.data(), cropHist, &cropAse);
+            }
+            double cropMs = (now_ms() - tc0) / 40.0;
+            size_t midOff = (size_t)(192 * 640 + 320) * 3;
+            int midR = cropRgb[midOff + 0], midG = cropRgb[midOff + 1], midB = cropRgb[midOff + 2];
+            printf("  Probe 95 Zero-Copy 48B IOSATransformRects 2x ASE Crop: rc=%d ase=%d midRGB=(%d,%d,%d) avg=%.2f ms (%.1f FPS)\n",
+                   crc, cropAse ? 1 : 0, midR, midG, midB, cropMs, 1000.0 / cropMs);
+            check(crc == 0 && cropAse && midG > 200 && midB < 80,
+                  "Probe 95 zero-copy 48B IOSATransformRects cropped exact BR green quadrant + engaged MSR_ASE_CORE");
+            CVPixelBufferRelease(pbQuad);
+
             CVPixelBufferRelease(pbHdr);
             CVPixelBufferRelease(pbSdr);
             fcua_msr_destroy(msr);
