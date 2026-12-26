@@ -329,20 +329,26 @@ final class LiveOCRGrounder {
         let uiLine = uiEntries.isEmpty ? "" : "UI[\(uiEntries.joined(separator: " "))]"
 
         // If AX had no live text readouts (e.g. canvas / Electron / --display), enrich State & shortState with top OCR text!
+        // Skip tiny window-titlebar chrome (y < 60) when AX already supplied Win:"..." so body content isn't crowded out.
         var stateLine = ax.stateLine
         var shortState = ax.shortState
         let axHasReadout = stateLine.contains("=\"")
-        if !axHasReadout && !ocr.lines.isEmpty {
-            let summary = ocr.lines.prefix(2)
-                .map { $0.replacingOccurrences(of: "\"", with: "'") }
-                .joined(separator: " | ")
-            let clippedSum = summary.count > 72 ? String(summary.prefix(72)) : summary
-            if stateLine.isEmpty {
-                stateLine = "State: ocr=\"\(clippedSum)\""
-            } else {
-                stateLine += " ocr=\"\(clippedSum)\""
+        let axHasWinTitle = stateLine.contains("Win:\"")
+        if !axHasReadout && !ocr.items.isEmpty {
+            let bodyTexts = ocr.items
+                .filter { !axHasWinTitle || $0.y >= 60 }
+                .map { $0.text.replacingOccurrences(of: "\"", with: "'") }
+            let chosen = bodyTexts.isEmpty ? ocr.lines.map { $0.replacingOccurrences(of: "\"", with: "'") } : bodyTexts
+            if !chosen.isEmpty {
+                let summary = chosen.prefix(2).joined(separator: " | ")
+                let clippedSum = summary.count > 72 ? String(summary.prefix(72)) : summary
+                if stateLine.isEmpty {
+                    stateLine = "State: ocr=\"\(clippedSum)\""
+                } else {
+                    stateLine += " ocr=\"\(clippedSum)\""
+                }
+                shortState = String(clippedSum.prefix(28))
             }
-            shortState = String(clippedSum.prefix(28))
         }
 
         let hasMatch = ax.hasTaskMatch || topCands.contains(where: { !$0.isAx && $0.score >= 8 })

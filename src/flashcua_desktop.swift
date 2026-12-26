@@ -1167,19 +1167,18 @@ final class LiveAXGrounder {
                     }
                 }
             }
-            // Capture compact trailing output lines for Terminal / shell AXTextArea (exact OCR of latest stdout!)
+            // Capture compact trailing text for Terminal shells AND general AXTextArea documents (TextEdit/Notes/editors!)
             if role == "AXTextArea" && readouts.count < 3 {
                 let d = str(el, kAXDescriptionAttribute).lowercased()
-                if d == "shell" || d.contains("terminal") {
-                    let v = (attr(el, kAXValueAttribute) as? String) ?? ""
-                    let nonEmpty = v.split(separator: "\n", omittingEmptySubsequences: true)
-                        .map { $0.trimmingCharacters(in: .whitespaces) }
-                        .filter { !$0.isEmpty && !$0.hasPrefix("░") && !$0.hasPrefix("❯") && !$0.hasPrefix("$") }
-                    if !nonEmpty.isEmpty {
-                        let tail = nonEmpty.suffix(3).joined(separator: " | ")
-                        let clipped = tail.count > 96 ? String(tail.suffix(96)) : tail
-                        readouts.append("tail=\"\(clipped.replacingOccurrences(of: "\"", with: "'"))\"")
-                    }
+                let v = (attr(el, kAXValueAttribute) as? String) ?? ""
+                let nonEmpty = v.split(separator: "\n", omittingEmptySubsequences: true)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty && !$0.hasPrefix("░") && !$0.hasPrefix("❯") && !$0.hasPrefix("$") }
+                if !nonEmpty.isEmpty {
+                    let tail = nonEmpty.suffix(3).joined(separator: " | ")
+                    let clipped = tail.count > 96 ? String(tail.suffix(96)) : tail
+                    let tag = (d == "shell" || d.contains("terminal")) ? "tail" : "doc"
+                    readouts.append("\(tag)=\"\(clipped.replacingOccurrences(of: "\"", with: "'"))\"")
                 }
             }
 
@@ -2074,10 +2073,10 @@ macOS desktop agent. Output ONLY RIL inside « » per screenshot. No prose.
 Coords X,Y in 0..999 (0,0 top-left, 999,999 bottom-right).
 Commands: «click!X,Y» «double!X,Y» «right!X,Y» «middle!X,Y» «move!X,Y» «drag!X1,Y1,X2,Y2» «scroll!N,X,Y» (N<0 down, N>0 up) «type!"text"» «key!cmd,a» «zoom!X1,Y1,X2,Y2» «unzoom!» «noop!» «done!"summary"» «fail!"reason"»
 Chain deterministic same-screen actions with > for speed (up to 6 per turn), e.g. «click!X,Y>type!"text">key!Return», «click!X,Y>type!"text">key!cmd,a>key!cmd,b», or «click!X1,Y1>click!X2,Y2>click!X3,Y3».
-Stop a chain before actions needing visual feedback (folder open, Return output, scroll) and NEVER chain «done!» with earlier actions — verify the result on screen first, then call «done!» alone.
+Stop a chain before actions needing visual feedback (folder open, Return output, scroll) and NEVER chain «done!"summary"» with earlier actions — verify the result on screen first, then call «done!"summary"» alone (always include the requested result/value inside quotes!).
 Use «zoom!X1,Y1,X2,Y2» for tiny/unclear text or icons (hardware 2x-4x crisp upscale).
 When UI["label"@(X,Y)] coordinates are listed, use those exact X,Y centers for matching controls.
-Act only on visible elements. NEVER call «done!» until EVERY step of the task is visibly complete on screen.\(thinkNote)
+Act only on visible elements. NEVER call «done!"summary"» until EVERY step of the task is visibly complete on screen.\(thinkNote)
 """
 
 signal(SIGPIPE, SIG_IGN)
