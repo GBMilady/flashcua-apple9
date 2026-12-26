@@ -350,8 +350,131 @@ int main(void) {
         fcua_mps_swiglu_destroy(mpsAne);
         fcua_mps_swiglu_destroy(mpsGpu);
 
+        // =====================================================================
+        // TEST 6: Probe 105 — Zero-Copy MSR17 (RGhA FP16) -> H15 ANE 5-Layer Vision Backbone
+        // =====================================================================
+        printf("\n=== Test 6: Probe 105 Zero-Copy MSR17 (RGhA FP16) -> H15 ANE 5-Layer Vision Backbone ===\n");
+        fcua_ane_vision * aneVis = fcua_ane_vision_create(256, 256, 1024);
+        check(aneVis != nullptr, "fcua_ane_vision_create(256, 256, 1024) compiled & loaded on H15 ANE");
+        if (aneVis) {
+            bool zc = fcua_ane_vision_is_zero_copy(aneVis);
+            int odim = fcua_ane_vision_out_dim(aneVis);
+            check(zc && odim == 1024, "Direct MSR17 RGhA -> H15 ANE IOSurface zero-copy map succeeded (0 CPU copies, 0 GPU!)");
+
+            CVPixelBufferRef pbA = make_salient_ui_bgra(1920, 1080);
+            CVPixelBufferRef pbB = make_test_pb(1920, 1080, kCVPixelFormatType_32BGRA);
+            CVPixelBufferLockBaseAddress(pbB, 0);
+            std::memset(CVPixelBufferGetBaseAddress(pbB), 0xE0, CVPixelBufferGetBytesPerRow(pbB) * 1080);
+            CVPixelBufferUnlockBaseAddress(pbB, 0);
+
+            std::vector<float> embA(odim, 0.0f), embB(odim, 0.0f);
+            double msrMs = 0.0, aneMs = 0.0;
+            // Warmup + sensitivity check on Frame A vs Frame B
+            int rcA = fcua_ane_vision_eval_surface(aneVis, CVPixelBufferGetIOSurface(pbA), 160, 90, 1600, 900,
+                                                   embA.data(), odim, &msrMs, &aneMs);
+            int rcB = fcua_ane_vision_eval_surface(aneVis, CVPixelBufferGetIOSurface(pbB), 160, 90, 1600, 900,
+                                                   embB.data(), odim, &msrMs, &aneMs);
+            double l2A = 0.0, maxDiffAB = 0.0;
+            for (int i = 0; i < odim; ++i) {
+                l2A += (double)embA[i] * (double)embA[i];
+                double d = std::fabs((double)embA[i] - (double)embB[i]);
+                if (d > maxDiffAB) maxDiffAB = d;
+            }
+            l2A = std::sqrt(l2A);
+            float cosDiff = fcua_ane_vision_cosine_diff(embA.data(), embB.data(), odim);
+
+            // Sustained end-to-end throughput measurement (50 frames)
+            double sumMsr = 0.0, sumAne = 0.0;
+            double tLoop0 = now_ms();
+            for (int i = 0; i < 50; ++i) {
+                fcua_ane_vision_eval_surface(aneVis, CVPixelBufferGetIOSurface(pbA), 160, 90, 1600, 900,
+                                             nullptr, 0, &msrMs, &aneMs);
+                sumMsr += msrMs;
+                sumAne += aneMs;
+            }
+            double totMs = (now_ms() - tLoop0) / 50.0;
+            printf("  Zero-Copy MSR17->H15 ANE (1600x900->256x256 RGhA): %.2f ms/frame (%.1f FPS | msr=%.2f ms, ane=%.2f ms)\n",
+                   totMs, 1000.0 / totMs, sumMsr / 50.0, sumAne / 50.0);
+            printf("  Input sensitivity: L2(A)=%.4f max|A-B|=%.5f cosDiff=%.5f\n", l2A, maxDiffAB, cosDiff);
+            check(rcA == 0 && rcB == 0 && l2A > 0.1 && maxDiffAB > 0.001,
+                  "Zero-copy H15 ANE vision backbone produced real input-sensitive embeddings");
+
+            CVPixelBufferRelease(pbA);
+            CVPixelBufferRelease(pbB);
+            fcua_ane_vision_destroy(aneVis);
+        }
+
+        // =====================================================================
+        // TEST 7: Probe 107 — Zero-GPU MSR17 Transform (180 deg), ColorRemapMode & PixelAveraging
+        // =====================================================================
+        printf("\n=== Test 7: Probe 107 Zero-GPU MSR17 Transform, ColorRemapMode (Invert/Gray) & PixelAveraging ===\n");
+        fcua_msr_ctx * msr107 = fcua_msr_create();
+        if (msr107) {
+            // Paint asymmetric 640x384 card: TL=Red(240,20,20), TR=Green(20,240,20), BL=Blue(20,20,240), BR=White(230,230,230)
+            CVPixelBufferRef pbCard = make_test_pb(640, 384, kCVPixelFormatType_32BGRA);
+            IOSurfaceRef sCard = CVPixelBufferGetIOSurface(pbCard);
+            IOSurfaceLock(sCard, 0, nullptr);
+            uint8_t * cp = (uint8_t *)IOSurfaceGetBaseAddress(sCard);
+            size_t cbpr = IOSurfaceGetBytesPerRow(sCard);
+            for (int y = 0; y < 384; ++y) {
+                uint8_t * row = cp + (size_t)y * cbpr;
+                for (int x = 0; x < 640; ++x) {
+                    uint8_t r = 230, g = 230, b = 230;
+                    if (x < 320 && y < 192)      { r = 240; g = 20;  b = 20;  }
+                    else if (x >= 320 && y < 192){ r = 20;  g = 240; b = 20;  }
+                    else if (x < 320 && y >= 192){ r = 20;  g = 20;  b = 240; }
+                    row[x * 4 + 0] = b; row[x * 4 + 1] = g; row[x * 4 + 2] = r; row[x * 4 + 3] = 255;
+                }
+            }
+            IOSurfaceUnlock(sCard, 0, nullptr);
+
+            std::vector<uint8_t> outRgb(640 * 384 * 3, 0);
+            auto sampleAt = [&](int x, int y, int & r, int & g, int & b) {
+                size_t off = (size_t)(y * 640 + x) * 3;
+                r = outRgb[off + 0]; g = outRgb[off + 1]; b = outRgb[off + 2];
+            };
+
+            // 7a. Transform=3 (180 deg rotation: TL becomes BR White, BR becomes TL Red!)
+            fcua_msr_set_preprocess(msr107, 3, 0, false);
+            int rcRot = fcua_msr_scale_bgra_to_rgb_and_hist(msr107, sCard, 640, 384, 0, 0, 0, 0, outRgb.data(), nullptr, nullptr);
+            int tlR, tlG, tlB, brR, brG, brB;
+            sampleAt(160, 96, tlR, tlG, tlB);
+            sampleAt(480, 288, brR, brG, brB);
+            printf("  Transform=3 (180 deg): rc=%d TL=(%d,%d,%d) BR=(%d,%d,%d)\n", rcRot, tlR, tlG, tlB, brR, brG, brB);
+            check(rcRot == 0 && tlR > 200 && tlG > 200 && tlB > 200 && brR > 200 && brG < 60 && brB < 60,
+                  "Probe 107 Transform=3 rotated TL(Red)<->BR(White) 180 deg in hardware");
+
+            // 7b. ColorRemapMode=1 (Hardware Invert: TL Red(240,20,20) -> Cyan(~15,~235,~235)!)
+            fcua_msr_set_preprocess(msr107, 0, 1, false);
+            int rcInv = fcua_msr_scale_bgra_to_rgb_and_hist(msr107, sCard, 640, 384, 0, 0, 0, 0, outRgb.data(), nullptr, nullptr);
+            sampleAt(160, 96, tlR, tlG, tlB);
+            printf("  ColorRemapMode=1 (Invert): rc=%d TL_Red->(%d,%d,%d)\n", rcInv, tlR, tlG, tlB);
+            check(rcInv == 0 && tlR < 60 && tlG > 190 && tlB > 190,
+                  "Probe 107 ColorRemapMode=1 inverted Red->Cyan on MSR17 NV12->BGRA CSC");
+
+            // 7c. ColorRemapMode=2 (Hardware Luma Grayscale: R == G == B!)
+            fcua_msr_set_preprocess(msr107, 0, 2, false);
+            int rcGray = fcua_msr_scale_bgra_to_rgb_and_hist(msr107, sCard, 640, 384, 0, 0, 0, 0, outRgb.data(), nullptr, nullptr);
+            sampleAt(160, 96, tlR, tlG, tlB);
+            printf("  ColorRemapMode=2 (Luma Gray): rc=%d TL_Red->(%d,%d,%d)\n", rcGray, tlR, tlG, tlB);
+            check(rcGray == 0 && std::abs(tlR - tlG) <= 4 && std::abs(tlG - tlB) <= 4 && tlR > 40 && tlR < 140,
+                  "Probe 107 ColorRemapMode=2 produced hardware luma grayscale (R==G==B)");
+
+            // 7d. PixelAveraging=YES hardware box downscale (640x384 -> 320x192)
+            std::vector<uint8_t> smallRgb(320 * 192 * 3, 0);
+            fcua_msr_set_preprocess(msr107, 0, 0, true);
+            int rcPA = fcua_msr_scale_bgra_to_rgb_and_hist(msr107, sCard, 320, 192, 0, 0, 0, 0, smallRgb.data(), nullptr, nullptr);
+            printf("  PixelAveraging=YES (640x384->320x192): rc=%d TL=(%d,%d,%d)\n",
+                   rcPA, smallRgb[(48 * 320 + 80) * 3 + 0], smallRgb[(48 * 320 + 80) * 3 + 1], smallRgb[(48 * 320 + 80) * 3 + 2]);
+            check(rcPA == 0 && smallRgb[(48 * 320 + 80) * 3 + 0] > 200,
+                  "Probe 107 PixelAveraging=YES hardware box downscale passed");
+
+            CVPixelBufferRelease(pbCard);
+            fcua_msr_destroy(msr107);
+        }
+
         printf("\n========================================================\n");
-        printf("%s\n", failures == 0 ? "ALL 5 SILICON STACK TESTS PASSED (0 failures)!" : "FAILED: silicon stack assertions failed!");
+        printf("%s\n", failures == 0 ? "ALL 7 SILICON STACK TESTS PASSED (0 failures)!" : "FAILED: silicon stack assertions failed!");
         return failures == 0 ? 0 : 1;
     }
 }

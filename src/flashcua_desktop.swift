@@ -1352,7 +1352,8 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         )
     }
 
-    init(w: Int, h: Int, enableMsr: Bool = true, hdrCapture: Bool = false) {
+    init(w: Int, h: Int, enableMsr: Bool = true, hdrCapture: Bool = false,
+         transformMode: Int = 0, colorRemap: Int = 0, pixelAveraging: Bool = false) {
         self.w = w
         self.h = h
         self.hdrCapture = hdrCapture
@@ -1361,6 +1362,9 @@ final class DesktopEyes: NSObject, SCStreamOutput, SCStreamDelegate {
         self.latestRGB = [UInt8](repeating: 0, count: w * h * 3)
         self.prevRGB = [UInt8](repeating: 0, count: w * h * 3)
         self.msrCtx = enableMsr ? fcua_msr_create() : nil
+        if let ctx = self.msrCtx {
+            fcua_msr_set_preprocess(ctx, Int32(transformMode), Int32(colorRemap), pixelAveraging)
+        }
         self.hwMsrActive = (self.msrCtx != nil)
     }
 
@@ -1956,6 +1960,10 @@ if hasFlag("help") || hasFlag("h") {
       --saliency <mode>        Probe 71 H15 ANE saliency zoom hint: auto (default), always, off (0% GPU)
       --no-saliency            Disable H15 ANE visual saliency hints
       --hdr                    Probe 57 0%-GPU HDR10/EDR -> SDR capture & IosaColorManagerMSR16 tone-mapping
+      --transform <0..7>       Probe 107 0%-GPU MSR17 hardware flip/rotate bitmask (4=90CW, 3=180, 7=270CW)
+      --rotate <deg>           Shorthand for --transform (0, 90, 180, or 270 degrees CW)
+      --color-remap <0..4>     Probe 107 0%-GPU MSR17 CSC remap (1=invert, 2=luma gray, 3=mean gray, 4=inv gray)
+      --pixel-avg              Probe 107 0%-GPU MSR17 hardware box/area downscaler (PixelAveraging=@YES)
       --no-msr                 Disable Apple Silicon MSR_ASE_CORE (0x09b) hardware scaler & ROI histogram
       --roi <X,Y,W,H>          Normalized 0..999 ROI for hardware IosaColorManager change histogram
       --no-row-ckpt            Disable GPU-resident top-row KV/GDN checkpoints
@@ -2045,6 +2053,23 @@ let useAxGround = !hasFlag("no-ax") && (windowQuery != nil || windowID != nil)
 let ocrMode: OcrMode = hasFlag("no-ocr") ? .off : OcrMode.parse(opt("ocr"))
 let saliencyMode: String = hasFlag("no-saliency") ? "off" : (opt("saliency") ?? "auto").lowercased()
 let hdrMode = hasFlag("hdr")
+let transformMode: Int = {
+    if let raw = opt("transform"), let v = Int(raw), v >= 0 && v <= 7 { return v }
+    if let deg = opt("rotate").flatMap({ Int($0) }) {
+        switch deg {
+        case 90:  return 4
+        case 180: return 3
+        case 270: return 7
+        default:  return 0
+        }
+    }
+    return 0
+}()
+let colorRemapMode: Int = {
+    if let raw = opt("color-remap"), let v = Int(raw), v >= 0 && v <= 4 { return v }
+    return 0
+}()
+let pixelAvgMode = hasFlag("pixel-avg")
 let useHwMsr = !hasFlag("no-msr")
 let roiSpec: (x: Int, y: Int, w: Int, h: Int)? = opt("roi").flatMap { s in
     let p = s.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
@@ -2134,7 +2159,8 @@ if noDraft { engineArgs.append("--no-draft") }
 if let drafterPath { engineArgs += ["--drafter", drafterPath] }
 if let modelPath { engineArgs += ["--model", modelPath] }
 
-let eyes = DesktopEyes(w: capW, h: capH, enableMsr: useHwMsr, hdrCapture: hdrMode)
+let eyes = DesktopEyes(w: capW, h: capH, enableMsr: useHwMsr, hdrCapture: hdrMode,
+                       transformMode: transformMode, colorRemap: colorRemapMode, pixelAveraging: pixelAvgMode)
 eyes.roiNorm = roiSpec
 let client: DesktopEngineClient
 do {

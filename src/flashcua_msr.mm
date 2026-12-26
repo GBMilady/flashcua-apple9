@@ -87,6 +87,13 @@ struct fcua_msr_ctx {
     IOSurfaceRef        hdr_sdr_nv12  = nullptr;
     int                 hdr_nv12_w    = 0;
     int                 hdr_nv12_h    = 0;
+    // Probe 107 hardware pre-processing state (0% GPU)
+    int                 transform_mode  = 0;    // 0..7
+    int                 color_remap     = 0;    // 0..4 (runs on NV12 -> BGRA CSC)
+    bool                pixel_averaging = false;
+    CVPixelBufferRef    remap_nv12_pb   = nullptr;
+    int                 remap_w         = 0;
+    int                 remap_h         = 0;
     uint32_t            hbuf[4096]; // Hardware writes 3x128 bins + metadata up to index 391!
 };
 
@@ -197,13 +204,26 @@ extern "C" void fcua_msr_destroy(fcua_msr_ctx * ctx) {
         ctx->hdr_cfg_cache = nil;
         ctx->hdr_proc = nil;
     }
-    if (ctx->hdr_sdr_nv12) CFRelease(ctx->hdr_sdr_nv12);
-    if (ctx->crop_surf)    CFRelease(ctx->crop_surf);
-    if (ctx->dst_surf)     CFRelease(ctx->dst_surf);
-    if (ctx->accel)        CFRelease((CFTypeRef) ctx->accel);
-    if (ctx->hdr_lib)      dlclose(ctx->hdr_lib);
-    if (ctx->dl_handle)    dlclose(ctx->dl_handle);
+    if (ctx->remap_nv12_pb) CVPixelBufferRelease(ctx->remap_nv12_pb);
+    if (ctx->hdr_sdr_nv12)  CFRelease(ctx->hdr_sdr_nv12);
+    if (ctx->crop_surf)     CFRelease(ctx->crop_surf);
+    if (ctx->dst_surf)      CFRelease(ctx->dst_surf);
+    if (ctx->accel)         CFRelease((CFTypeRef) ctx->accel);
+    if (ctx->hdr_lib)       dlclose(ctx->hdr_lib);
+    if (ctx->dl_handle)     dlclose(ctx->dl_handle);
     delete ctx;
+}
+
+extern "C" void fcua_msr_set_preprocess(
+    fcua_msr_ctx * ctx,
+    int            transform_mode,
+    int            color_remap,
+    bool           pixel_averaging
+) {
+    if (!ctx) return;
+    ctx->transform_mode  = (transform_mode >= 0 && transform_mode <= 7) ? transform_mode : 0;
+    ctx->color_remap     = (color_remap >= 0 && color_remap <= 4) ? color_remap : 0;
+    ctx->pixel_averaging = pixel_averaging;
 }
 
 extern "C" int fcua_msr_hdr_tonemap_surface(
@@ -357,6 +377,37 @@ extern "C" int fcua_msr_crop_scale_bgra_to_rgb_and_hist(
             }
         }
 
+        // Probe 107 ColorRemapMode (1=invert, 2=luma gray, 3=RGB mean gray, 4=inv luma gray) operates on
+        // NV12 -> BGRA CSC inside MSR17: if source is not yet NV12, stage through a CVPixelBufferCreate NV12 surface!
+        if (ctx->color_remap >= 1 && ctx->color_remap <= 4) {
+            const OSType afmt = IOSurfaceGetPixelFormat(active_src);
+            const bool is_nv12 = (afmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                                  afmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+            if (!is_nv12) {
+                const int ew = (full_src_w + 1) & ~1;
+                const int eh = (full_src_h + 1) & ~1;
+                if (!ctx->remap_nv12_pb || ctx->remap_w != ew || ctx->remap_h != eh) {
+                    if (ctx->remap_nv12_pb) CVPixelBufferRelease(ctx->remap_nv12_pb);
+                    ctx->remap_nv12_pb = nullptr;
+                    NSDictionary * pa = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+                    if (CVPixelBufferCreate(kCFAllocatorDefault, ew, eh,
+                                            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                            (__bridge CFDictionaryRef)pa, &ctx->remap_nv12_pb) == kCVReturnSuccess) {
+                        ctx->remap_w = ew;
+                        ctx->remap_h = eh;
+                    }
+                }
+                if (ctx->remap_nv12_pb) {
+                    IOSurfaceRef nvSurf = CVPixelBufferGetIOSurface(ctx->remap_nv12_pb);
+                    if (nvSurf && ctx->fn_xfer(ctx->accel, active_src, nvSurf,
+                                               (__bridge CFDictionaryRef)@{ @"ForceMaxSpeed": @YES },
+                                               nullptr, nullptr, nullptr) == 0) {
+                        active_src = nvSurf;
+                    }
+                }
+            }
+        }
+
         // Probe 95 zero-copy hardware ROI crop via 48-byte IOSATransformRects on IOSurfaceAcceleratorTransformSurface:
         // zero CPU memcpy, zero crop_surf allocation, works on BOTH 32BGRA and HDR-tonemapped NV12!
         const bool want_crop = (crop_w >= 32 && crop_h >= 32 && (crop_w < full_src_w || crop_h < full_src_h));
@@ -428,9 +479,18 @@ extern "C" int fcua_msr_crop_scale_bgra_to_rgb_and_hist(
             return !(env && env[0] == '1');
         }();
 
-        NSMutableDictionary * opts = [NSMutableDictionary dictionaryWithCapacity:10];
+        NSMutableDictionary * opts = [NSMutableDictionary dictionaryWithCapacity:14];
         if (disable_pseudo_linear && !is_hdr_pixel_format(IOSurfaceGetPixelFormat(active_src))) {
             opts[@"DisablePseudoLinearScaling"] = @YES;
+        }
+        if (ctx->transform_mode >= 1 && ctx->transform_mode <= 7) {
+            opts[@"Transform"] = @(ctx->transform_mode);
+        }
+        if (ctx->color_remap >= 1 && ctx->color_remap <= 4) {
+            opts[@"ColorRemapMode"] = @(ctx->color_remap);
+        }
+        if (ctx->pixel_averaging) {
+            opts[@"PixelAveraging"] = @YES;
         }
         if (want_ase) {
             opts[@"DirectionalScalingEnable"] = @YES;

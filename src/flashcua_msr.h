@@ -69,6 +69,17 @@ int fcua_msr_hdr_tonemap_surface(
     size_t *       out_cfg_bytes
 );
 
+// Probe 107 Zero-GPU MSR17 pre-processing controls:
+//   - transform_mode:  0=identity, 1=H-flip, 2=V-flip, 3=180deg, 4=90CW, 5=90CW+H, 6=90CW+V, 7=270CW
+//   - color_remap:     0=off, 1=invert, 2=luma grayscale (0.299R+0.587G+0.114B), 3=RGB mean gray, 4=inv luma gray
+//   - pixel_averaging: true -> hardware box/area downscaler (PixelAveraging=@YES)
+void fcua_msr_set_preprocess(
+    fcua_msr_ctx * ctx,
+    int            transform_mode,
+    int            color_remap,
+    bool           pixel_averaging
+);
+
 // Compute exact L1 pixel-count delta between two 3x128-bin hardware histograms (0.1 us CPU!).
 uint64_t fcua_msr_hist_l1_diff(const uint32_t * hist_a384, const uint32_t * hist_b384);
 
